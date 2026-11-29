@@ -157,7 +157,7 @@ let xml = """
 <avatarFull>https://avatars.akamai.steamstatic.com/test_full.jpg</avatarFull>
 <group><steamID>Wrong player</steamID></group></profile>
 """
-let metadata = SteamSettingsProfile.parse(Data(xml.utf8), steamID: 76561198000000000)
+private let metadata = SteamSettingsProfile.parse(Data(xml.utf8), steamID: 76561198000000000)
 assert(metadata?.name == "Player & Friends")
 assert(metadata?.avatarURL?.host == "avatars.akamai.steamstatic.com")
 assert(SteamSettingsProfile.parse(Data(xml.utf8), steamID: 76561198000000001) == nil)
