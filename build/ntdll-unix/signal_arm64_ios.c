@@ -1444,22 +1444,36 @@ static int ios_mach_alias_store_allowed( int in_jit, uintptr_t addr )
     return prot >= 0 && (prot & PROT_WRITE);
 }
 
-/* Signal-safe 32/64-bit CAS core, shared semantics with the BSD alias path.
+/* Signal-safe CAS core for all scalar widths, shared semantics with the BSD alias path.
  * Caller establishes full alias coverage. FP/LR encodings deliberately
  * decline: Darwin's __x array contains only x0..x28. No Wine logging here. */
 static int ios_mach_emulate_cas(uint32_t insn, uintptr_t rw_addr, uint64_t gpr[29])
 {
     unsigned rs, rt, width;
     uint64_t expected, desired;
-    if ((insn & 0xbfa07c00u) != 0x88a07c00u) return 0;
+    if ((insn & 0x3fa07c00u) != 0x08a07c00u) return 0;
     rs = (insn >> 16) & 31;
     rt = insn & 31;
-    width = (insn & 0x40000000u) ? 8 : 4;
+    width = 1u << (insn >> 30);
     if ((rs >= 29 && rs != 31) || (rt >= 29 && rt != 31)) return 0;
     if (!rw_addr || (rw_addr & (width - 1))) return 0;
     expected = rs == 31 ? 0 : gpr[rs];
     desired = rt == 31 ? 0 : gpr[rt];
-    if (width == 8)
+    if (width == 1)
+    {
+        uint8_t expected8 = (uint8_t)expected;
+        __atomic_compare_exchange_n((uint8_t *)rw_addr, &expected8, (uint8_t)desired,
+                                    0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        expected = expected8;
+    }
+    else if (width == 2)
+    {
+        uint16_t expected16 = (uint16_t)expected;
+        __atomic_compare_exchange_n((uint16_t *)rw_addr, &expected16, (uint16_t)desired,
+                                    0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        expected = expected16;
+    }
+    else if (width == 8)
     {
         __atomic_compare_exchange_n((uint64_t *)rw_addr, &expected, desired,
                                     0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
@@ -4467,31 +4481,33 @@ static void *ios_mach_exception_thread( void *arg )
                             }
                         }
                     }
-                    /* FEX's native backpatch lock uses CASAL on the pool RX
-                     * view. Handle it before Mach-to-guest delivery; otherwise
-                     * a host-runtime fault escapes into the guest's VEH.
-                     * Deliberately limited to full-width accesses within the
-                     * existing pool alias; no new mapping or permission grant. */
-                    if (!emulated && in_jit &&
-                        (insn & 0xbfa07c00u) == 0x88a07c00u)
+                    /* Both native backpatch locks and guest JIT precodes use
+                     * CAS on RX aliases. CoreCLR's CASAL X11,X0,[X25]
+                     * (c8ebff20) patches an anonymous guest alias, so limiting
+                     * this path to the native pool delivered a spurious AV.
+                     * The logical write gate above still dispatches SMC traps
+                     * first. Require the entire aligned access to have one
+                     * contiguous RW alias; never grant physical RX writes. */
+                    if (!emulated && (insn & 0x3fa07c00u) == 0x08a07c00u)
                     {
-                        unsigned cas_width = (insn & 0x40000000u) ? 8 : 4;
+                        unsigned cas_width = 1u << (insn >> 30);
                         /* madeira-bcd pool-low: within region C for a lock word there */
                         int cas_inside = in_low
                             ? ios_jit_low_size_global >= cas_width &&
                               fault_addr - ios_jit_low_rx_global <= ios_jit_low_size_global - cas_width
-                            : sz >= cas_width && fault_addr - rx <= sz - cas_width;
-                        if (cas_inside &&
+                            : in_jit ? sz >= cas_width && fault_addr - rx <= sz - cas_width
+                            : ios_jit_anon_alias_lookup( fault_addr + cas_width - 1 ) == rw_addr + cas_width - 1;
+                        if (cas_inside && !(fault_addr & (cas_width - 1)) &&
                             ios_mach_emulate_cas(insn, rw_addr, state.__x))
                         {
                             static unsigned cas_mach_logs;
                             emulated = 1;
                             if (cas_mach_logs++ < 16)
                                 dprintf(STDERR_FILENO,
-                                        "[mach-cas] insn=%08x pc=%llx addr=%llx rw=%llx width=%u\n",
+                                        "[mach-cas] insn=%08x pc=%llx addr=%llx rw=%llx width=%u guest=%d\n",
                                         insn, (unsigned long long)fault_pc,
                                         (unsigned long long)fault_addr,
-                                        (unsigned long long)rw_addr, cas_width);
+                                        (unsigned long long)rw_addr, cas_width, !in_jit);
                         }
                     }
                     /* ml350 DISCRIMINATOR: alias EXISTS but the instruction is not
