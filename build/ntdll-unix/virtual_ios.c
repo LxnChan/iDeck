@@ -3700,6 +3700,39 @@ static int ios_tail_carve_occupied( const void *base, size_t size )
 static unsigned ios_tail_carve_n;
 static pthread_mutex_t ios_tail_carve_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Native EC_CODE allocations share the executable pool with PE image copies.
+ * Only the carve ledger proves that a range is translator code, rather than
+ * guest code that needs invalidation. Retired entries remain native until the
+ * recycler removes them from this ledger. Low carves have wrapping offsets. */
+NTSTATUS unixcall_ios_query_emulator_range(void *args)
+{
+    struct ios_query_emulator_range_params *p = args;
+    uintptr_t address, length, rx_base = (uintptr_t)ios_jit_rx_base_global;
+    unsigned i;
+
+    if (!p || p->size != sizeof(*p) || p->version != 1) return STATUS_INVALID_PARAMETER;
+    p->native = 0;
+    address = p->address;
+    length = p->length ? p->length : 1;
+    if (!rx_base || !address || length > UINTPTR_MAX - address) return STATUS_SUCCESS;
+
+    /* Called at the PE syscall boundary, never from a Mach exception handler.
+     * No allocation, PE callback, or cache operation may run under this lock. */
+    pthread_mutex_lock( &ios_tail_carve_lock );
+    for (i = 0; i < ios_tail_carve_n; i++)
+    {
+        uintptr_t base = rx_base + ios_tail_carves[i].off;
+        size_t size = ios_tail_carves[i].size;
+        if (address >= base && address - base < size && length <= size - (address - base))
+        {
+            p->native = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock( &ios_tail_carve_lock );
+    return STATUS_SUCCESS;
+}
+
 /* madeira-bcd: a dead pseudo-process's FEX code buffers.
  *
  * FEX releases a code buffer when it rotates to a new one, never when its

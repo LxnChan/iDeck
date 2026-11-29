@@ -1,0 +1,233 @@
+Wine ntdll: keep translator code notifications out of guest invalidation.
+
+Retain LGPL-2.1-or-later and all existing source notices.
+The underlying memory operation and hardware instruction cache flush remain
+unconditional. Unknown ranges and guest JIT aliases retain all notifications.
+
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -362,6 +362,61 @@
+     CHPE_V2_CPU_AREA_INFO *area = get_arm64ec_cpu_area();
+ 
+     if (area) area->InSyscallCallback = 0;
++}
++
++/* Translator-owned ARM code is not guest code. In particular, unlinking a
++ * translated block flushes its patched ARM instruction while the guest cache
++ * locks are held. Feeding that flush back into guest invalidation deadlocks.
++ * Ask the Unix allocation ledger; pool images and guest JIT aliases must still
++ * notify. The raw syscall (including the hardware cache flush) always runs. */
++static BOOL ios_emulator_native_range( const char *operation, const void *addr, SIZE_T size )
++{
++    struct ios_query_emulator_range_params params = { sizeof(params), 1, (ULONG_PTR)addr, size, 0, 0 };
++    static LONG skipped;
++
++    if (!pBTCpu64IosAddAliasMapping || !__wine_unixlib_handle || !addr) return FALSE;
++    if (__wine_unix_call( __wine_unixlib_handle, unix_ios_query_emulator_range, &params ) ||
++        !params.native) return FALSE;
++    if (InterlockedIncrement( &skipped ) <= 16)
++        ERR( "[native-notify] skipped guest %s for translator code %p+%Ix\n", operation, addr, size );
++    return TRUE;
++}
++
++static void ios_notify_memory_alloc( void *addr, SIZE_T size, ULONG type, ULONG protect,
++                                     BOOL after, NTSTATUS status )
++{
++    if (pNotifyMemoryAlloc && !ios_emulator_native_range( "alloc", addr, size ))
++        pNotifyMemoryAlloc( addr, size, type, protect, after, status );
++}
++
++static void ios_notify_memory_free( void *addr, SIZE_T size, ULONG type, BOOL after, NTSTATUS status )
++{
++    if (pNotifyMemoryFree && !ios_emulator_native_range( "free", addr, size ))
++        pNotifyMemoryFree( addr, size, type, after, status );
++}
++
++static void ios_notify_memory_protect( void *addr, SIZE_T size, ULONG protect, BOOL after, NTSTATUS status )
++{
++    if (pNotifyMemoryProtect && !ios_emulator_native_range( "protect", addr, size ))
++        pNotifyMemoryProtect( addr, size, protect, after, status );
++}
++
++static void ios_notify_flush_cache( const void *addr, SIZE_T size )
++{
++    if (pBTCpu64FlushInstructionCache && !ios_emulator_native_range( "flush", addr, size ))
++        pBTCpu64FlushInstructionCache( addr, size );
++}
++
++static void ios_notify_flush_cache_heavy( const void *addr, SIZE_T size )
++{
++    if (pFlushInstructionCacheHeavy && !ios_emulator_native_range( "flush-heavy", addr, size ))
++        pFlushInstructionCacheHeavy( addr, size );
++}
++
++static void ios_notify_memory_dirty( void *addr, SIZE_T size )
++{
++    if (pBTCpu64NotifyMemoryDirty && !ios_emulator_native_range( "write", addr, size ))
++        pBTCpu64NotifyMemoryDirty( addr, size );
+ }
+ 
+ /**********************************************************************
+@@ -1309,13 +1364,13 @@
+ 
+     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualAlloc,
+                                                       *ret, *size_ptr, 3, type, protect, 0 );
+-    else if (pNotifyMemoryAlloc) pNotifyMemoryAlloc( *ret, *size_ptr, type, protect, FALSE, 0 );
++    else if (pNotifyMemoryAlloc) ios_notify_memory_alloc( *ret, *size_ptr, type, protect, FALSE, 0 );
+ 
+     status = syscall_NtAllocateVirtualMemory( process, ret, zero_bits, size_ptr, type, protect );
+ 
+     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualAlloc,
+                                                       *ret, *size_ptr, 3, type, protect, status );
+-    else if (pNotifyMemoryAlloc) pNotifyMemoryAlloc( *ret, *size_ptr, type, protect, TRUE, status );
++    else if (pNotifyMemoryAlloc) ios_notify_memory_alloc( *ret, *size_ptr, type, protect, TRUE, status );
+ 
+     /* ml387 probe: each new guest thread costs 2x128MB of un-named
+      * reserve-only VA ([guest-reserve] census) and the guest band hit 38MB
+@@ -1350,13 +1405,13 @@
+ 
+     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualAlloc,
+                                                       *ret, *size_ptr, 3, type, protect, 0 );
+-    else if (pNotifyMemoryAlloc) pNotifyMemoryAlloc( *ret, *size_ptr, type, protect, FALSE, 0 );
++    else if (pNotifyMemoryAlloc) ios_notify_memory_alloc( *ret, *size_ptr, type, protect, FALSE, 0 );
+ 
+     status = syscall_NtAllocateVirtualMemoryEx( process, ret, size_ptr, type, protect, parameters, count );
+ 
+     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualAlloc,
+                                                       *ret, *size_ptr, 3, type, protect, status );
+-    else if (pNotifyMemoryAlloc) pNotifyMemoryAlloc( *ret, *size_ptr, type, protect, TRUE, status );
++    else if (pNotifyMemoryAlloc) ios_notify_memory_alloc( *ret, *size_ptr, type, protect, TRUE, status );
+ 
+     leave_syscall_callback();
+     return status;
+@@ -1387,7 +1442,7 @@
+         if (!RtlIsCurrentProcess( process ))
+             send_cross_process_notification( process, CrossProcessFlushCache, addr, size, 0 );
+         else if (pBTCpu64FlushInstructionCache)
+-            pBTCpu64FlushInstructionCache( addr, size );
++            ios_notify_flush_cache( addr, size );
+         leave_syscall_callback();
+     }
+     return status;
+@@ -1757,13 +1812,13 @@
+ 
+     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualFree,
+                                                       *addr_ptr, *size_ptr, 2, type, 0 );
+-    else if (pNotifyMemoryFree) pNotifyMemoryFree( *addr_ptr, *size_ptr, type, FALSE, 0 );
++    else if (pNotifyMemoryFree) ios_notify_memory_free( *addr_ptr, *size_ptr, type, FALSE, 0 );
+ 
+     status = syscall_NtFreeVirtualMemory( process, addr_ptr, size_ptr, type );
+ 
+     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualFree,
+                                                       *addr_ptr, *size_ptr, 2, type, status );
+-    else if (pNotifyMemoryFree) pNotifyMemoryFree( *addr_ptr, *size_ptr, type, TRUE, status );
++    else if (pNotifyMemoryFree) ios_notify_memory_free( *addr_ptr, *size_ptr, type, TRUE, status );
+ 
+     /* ml386 probe (task #57): same-region free livelock — CEF calls
+      * NtFreeVirtualMemory on ONE 64KB range thousands of times while making no
+@@ -2178,7 +2233,7 @@
+          * own protections, so suppressing the notification cannot lose a genuine
+          * executability transition — whereas forwarding it loses ALL of them. */
+         if (!ios_bulk_protect_suppressed( "cur-pre", *addr_ptr, *size_ptr, new_prot ))
+-            pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, FALSE, 0 );
++            ios_notify_memory_protect( *addr_ptr, *size_ptr, new_prot, FALSE, 0 );
+     }
+ 
+     /* iOS-Madeira ml186 PROBE. libcef IS registered at map time ([map-notify] addr=...
+@@ -2237,7 +2292,7 @@
+                                                              *addr_ptr, *size_ptr, 2, new_prot, st );
+             else if (pNotifyMemoryProtect
+                      && !ios_bulk_protect_suppressed( "cur-post", *addr_ptr, *size_ptr, new_prot ))
+-                pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, TRUE, st );
++                ios_notify_memory_protect( *addr_ptr, *size_ptr, new_prot, TRUE, st );
+             /* ml1259: this early return skipped the leave, so the thread kept
+              * InSyscallCallback set and its next notifications to FEX (protect,
+              * flush, alloc) were dropped until something else cleared it. */
+@@ -2252,7 +2307,7 @@
+                                                       *addr_ptr, *size_ptr, 2, new_prot, status );
+     else if (pNotifyMemoryProtect
+              && !ios_bulk_protect_suppressed( "cur-post", *addr_ptr, *size_ptr, new_prot ))
+-        pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, TRUE, status );
++        ios_notify_memory_protect( *addr_ptr, *size_ptr, new_prot, TRUE, status );
+ 
+     leave_syscall_callback();
+     return status;
+@@ -2435,7 +2490,7 @@
+ 
+     if (flush)
+     {
+-        if (pFlushInstructionCacheHeavy) pFlushInstructionCacheHeavy( NULL, 0 );
++        if (pFlushInstructionCacheHeavy) ios_notify_flush_cache_heavy( NULL, 0 );
+         while (entry)
+         {
+             next = entry->next;
+@@ -2452,13 +2507,13 @@
+         case CrossProcessPreVirtualAlloc:
+         case CrossProcessPostVirtualAlloc:
+             if (!pNotifyMemoryAlloc) break;
+-            pNotifyMemoryAlloc( (void *)entry->addr, entry->size, entry->args[0], entry->args[1],
++            ios_notify_memory_alloc( (void *)entry->addr, entry->size, entry->args[0], entry->args[1],
+                                 entry->id == CrossProcessPostVirtualAlloc, entry->args[2] );
+             break;
+         case CrossProcessPreVirtualFree:
+         case CrossProcessPostVirtualFree:
+             if (!pNotifyMemoryFree) break;
+-            pNotifyMemoryFree( (void *)entry->addr, entry->size, entry->args[0],
++            ios_notify_memory_free( (void *)entry->addr, entry->size, entry->args[0],
+                                entry->id == CrossProcessPostVirtualFree, entry->args[1] );
+             break;
+         case CrossProcessPreVirtualProtect:
+@@ -2471,20 +2526,20 @@
+              * the wipe still happened. Guard it identically. */
+             if (ios_bulk_protect_suppressed( "xproc", (void *)entry->addr, entry->size,
+                                              entry->args[0] )) break;
+-            pNotifyMemoryProtect( (void *)entry->addr, entry->size, entry->args[0],
++            ios_notify_memory_protect( (void *)entry->addr, entry->size, entry->args[0],
+                                   entry->id == CrossProcessPostVirtualProtect, entry->args[1] );
+             break;
+         case CrossProcessFlushCache:
+             if (!pBTCpu64FlushInstructionCache) break;
+-            pBTCpu64FlushInstructionCache( (void *)entry->addr, entry->size );
++            ios_notify_flush_cache( (void *)entry->addr, entry->size );
+             break;
+         case CrossProcessFlushCacheHeavy:
+             if (!pFlushInstructionCacheHeavy) break;
+-            pFlushInstructionCacheHeavy( (void *)entry->addr, entry->size );
++            ios_notify_flush_cache_heavy( (void *)entry->addr, entry->size );
+             break;
+         case CrossProcessMemoryWrite:
+             if (!pBTCpu64NotifyMemoryDirty) break;
+-            pBTCpu64NotifyMemoryDirty( (void *)entry->addr, entry->size );
++            ios_notify_memory_dirty( (void *)entry->addr, entry->size );
+             break;
+         }
+         next = entry->next;
+--- a/dlls/ntdll/unixlib.h
++++ b/dlls/ntdll/unixlib.h
+@@ -144,6 +144,18 @@
+     ULONG synced;        /* OUT: 1 if a JIT-pool copy existed and was updated */
+ };
+ 
++/* Versioned, read-only ownership query. Zero length tests one byte, allowing
++ * MEM_RELEASE notifications to classify their allocation before the syscall. */
++struct ios_query_emulator_range_params
++{
++    unsigned int size;
++    unsigned int version;       /* 1 */
++    unsigned long long address;
++    unsigned long long length;
++    unsigned int native;        /* OUT: whole range belongs to a native code carve */
++    unsigned int reserved;
++};
++
+ enum ntdll_unix_funcs
+ {
+     unix_load_so_dll,
+@@ -162,6 +174,7 @@
+     unix_ios_mono_bridge_ptr,   /* ml648 — APPEND ONLY: inserting renumbers every later ordinal */
+     unix_ios_get_fex_arena,     /* ml800 — APPEND ONLY */
+     unix_ios_sync_pe_write,     /* append only: sync loader TLS index into JIT copy */
++    unix_ios_query_emulator_range, /* append only: native code allocation ownership */
+ };
+ 
+ extern unixlib_handle_t __wine_unixlib_handle;

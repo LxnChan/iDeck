@@ -254,6 +254,8 @@ class Win32uAttachOrder(unittest.TestCase):
             loader.parent.mkdir(parents=True)
             original = path.read_text(encoding="utf-8")
             loader.write_text(original, encoding="utf-8", newline="\n")
+            for name in ("signal_arm64ec.c", "unixlib.h"):
+                shutil.copyfile(wine / "dlls/ntdll" / name, loader.with_name(name))
             # git apply outside a repo still respects an enclosing worktree;
             # make the miniature checkout explicit and keep all tests local.
             subprocess.run(["git", "init", "-q", str(work)], check=True)

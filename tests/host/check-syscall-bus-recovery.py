@@ -44,6 +44,8 @@ with tempfile.TemporaryDirectory(prefix='ideck-bus-recovery-') as directory:
     loader = work/'dlls/ntdll/loader.c'
     loader.parent.mkdir(parents=True)
     loader.write_text((root/'wine/dlls/ntdll/loader.c').read_text(encoding='utf-8'), encoding='utf-8', newline='\n')
+    for name in ('signal_arm64ec.c', 'unixlib.h'):
+        shutil.copyfile(root/'wine/dlls/ntdll'/name, loader.with_name(name))
     subprocess.run(['git', 'init', '-q', str(work)], check=True)
     overlay.apply(work)
     patched = loader.read_text(encoding='utf-8')

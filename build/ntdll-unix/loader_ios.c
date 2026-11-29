@@ -1424,6 +1424,7 @@ extern NTSTATUS unixcall_ios_jit_alias_probe(void *args);        /* ml631, virtu
 extern NTSTATUS unixcall_ios_mono_bridge_ptr(void *args);        /* ml648, virtual_ios.c */
 extern NTSTATUS unixcall_ios_get_fex_arena(void *args);          /* ml800, virtual_ios.c */
 extern NTSTATUS unixcall_ios_sync_pe_write(void *args);          /* loader TLS index, virtual_ios.c */
+extern NTSTATUS unixcall_ios_query_emulator_range(void *args);   /* native code ownership, virtual_ios.c */
 
 static NTSTATUS ios_wrap_0(void *a) { return ios_wrap_unix_call(0, a, load_so_dll); }
 static NTSTATUS ios_wrap_1(void *a) { return ios_wrap_unix_call(1, a, unwind_builtin_dll); }
@@ -1530,6 +1531,7 @@ static NTSTATUS ios_wrap_10(void *a) { return ios_wrap_unix_call(10, a, unixcall
 static NTSTATUS ios_wrap_11(void *a) { return ios_wrap_unix_call(11, a, unixcall_ios_mono_bridge_ptr); }
 static NTSTATUS ios_wrap_12(void *a) { return ios_wrap_unix_call(12, a, unixcall_ios_get_fex_arena); }
 static NTSTATUS ios_wrap_13(void *a) { return ios_wrap_unix_call(13, a, unixcall_ios_sync_pe_write); }
+static NTSTATUS ios_wrap_14(void *a) { return ios_wrap_unix_call(14, a, unixcall_ios_query_emulator_range); }
 
 static const unixlib_entry_t unix_call_funcs[] =
 {
@@ -1538,6 +1540,7 @@ static const unixlib_entry_t unix_call_funcs[] =
     ios_wrap_8, ios_wrap_9, ios_wrap_10, ios_wrap_11,   /* ml648 */
     ios_wrap_12,                                        /* ml800 */
     ios_wrap_13,                                        /* loader TLS index */
+    ios_wrap_14,                                        /* native code ownership */
 };
 #else
 static const unixlib_entry_t unix_call_funcs[] =
@@ -1556,6 +1559,7 @@ static const unixlib_entry_t unix_call_funcs[] =
     unixcall_ios_mono_bridge_ptr,   /* ml648 */
     unixcall_ios_get_fex_arena,     /* ml800 */
     unixcall_ios_sync_pe_write,     /* loader TLS index */
+    unixcall_ios_query_emulator_range, /* native code ownership */
 };
 #endif
 
@@ -1590,6 +1594,7 @@ const unixlib_entry_t unix_call_wow64_funcs[] =
     wow64_ios_unsupported,               /* ml648 ios_mono_bridge_ptr */
     wow64_ios_unsupported,               /* ml800 ios_get_fex_arena */
     wow64_ios_unsupported,               /* ios_sync_pe_write */
+    wow64_ios_unsupported,               /* ios_query_emulator_range */
 };
 
 #endif  /* _WIN64 */

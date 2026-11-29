@@ -8,7 +8,8 @@ import sys
 
 
 PATCH = Path(__file__).resolve().with_name("win32u-attach-order.patch")
-PATCHES = (PATCH, PATCH.with_name("bounded-detach-probe.patch"))
+PATCHES = (PATCH, PATCH.with_name("bounded-detach-probe.patch"),
+           PATCH.with_name("native-code-notifications.patch"))
 WINE = PATCH.parents[2] / "wine"
 
 
