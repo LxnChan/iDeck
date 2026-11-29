@@ -2635,6 +2635,206 @@ struct LibraryGroupedGames<LocalCell: View>: View {
     }
 }
 
+/// Profile requests use a public Steam ID and never send authentication tokens.
+private struct SteamSettingsProfile {
+    let name: String
+    let avatarURL: URL?
+
+    static func steamID(refreshToken: String) -> UInt64? {
+        let parts = refreshToken.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[1].utf8.count <= 8192 else { return nil }
+        var payload = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        payload += String(repeating: "=", count: (4 - payload.count % 4) % 4)
+        guard let data = Data(base64Encoded: payload),
+              let claims = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let subject = claims["sub"] as? String, let id = UInt64(subject), id > 0 else { return nil }
+        return id
+    }
+
+    static func parse(_ data: Data, steamID: UInt64) -> SteamSettingsProfile? {
+        guard data.count <= 256 * 1024 else { return nil }
+        let fields = ProfileXML()
+        let parser = XMLParser(data: data)
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = fields
+        guard parser.parse(), fields.values["steamID64"] == String(steamID) else { return nil }
+        let name = (fields.values["steamID"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        let avatar = URL(string: fields.values["avatarFull"] ?? "")
+        let trustedAvatar = avatar.flatMap { url -> URL? in
+            guard url.scheme == "https", let host = url.host,
+                  host.hasSuffix(".steamstatic.com") || host == "steamcdn-a.akamaihd.net" else { return nil }
+            return url
+        }
+        return SteamSettingsProfile(name: name, avatarURL: trustedAvatar)
+    }
+
+    private final class ProfileXML: NSObject, XMLParserDelegate {
+        var values: [String: String] = [:]
+        private var path: [String] = []
+        func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                    qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+            path.append(elementName)
+        }
+        func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+            path.removeLast()
+        }
+        func parser(_ parser: XMLParser, foundCharacters string: String) { append(string) }
+        func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+            if let text = String(data: CDATABlock, encoding: .utf8) { append(text) }
+        }
+        private func append(_ text: String) {
+            guard path.count == 2, path.first == "profile", let key = path.last,
+                  ["steamID64", "steamID", "avatarFull"].contains(key) else { return }
+            values[key, default: ""] += text
+        }
+    }
+}
+
+private struct SteamSettingsAccountRow: View {
+    @ObservedObject private var account = SteamSignInModel.shared
+    @State private var profile: SteamSettingsProfile?
+    @State private var avatar: UIImage?
+    @State private var profileAccount: String?
+
+    var body: some View {
+        let current = profileAccount == account.accountName
+        HStack(spacing: 12) {
+            Group {
+                if current, let avatar {
+                    Image(uiImage: avatar).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "person.crop.circle.fill").resizable().scaledToFit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 56, height: 56).clipShape(Circle()).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text((current ? profile?.name : nil) ?? account.accountName ?? "Steam")
+                    .font(.headline).lineLimit(2)
+                Text(account.signedIn ? "Steam account, client, and saves" : "Sign in, client, and saves")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 10)
+        .task(id: account.accountName) {
+            profile = nil; avatar = nil; profileAccount = account.accountName
+            guard let name = account.accountName, let tokens = SteamTokenStore().loadTokens(),
+                  tokens.accountName == name,
+                  let id = SteamSettingsProfile.steamID(refreshToken: tokens.refreshToken) else { return }
+            let session = NetworkProxySettings.shared.makeSession()
+            defer { session.invalidateAndCancel() }
+            do {
+                var request = URLRequest(url: URL(string: "https://steamcommunity.com/profiles/\(id)/?xml=1")!)
+                request.timeoutInterval = 15
+                let (data, response) = try await session.data(for: request)
+                guard (response as? HTTPURLResponse)?.statusCode == 200,
+                      let metadata = SteamSettingsProfile.parse(data, steamID: id),
+                      !Task.isCancelled, account.accountName == name else { return }
+                profile = metadata
+                if let url = metadata.avatarURL {
+                    var imageRequest = URLRequest(url: url)
+                    imageRequest.timeoutInterval = 15
+                    let (image, response) = try await session.data(for: imageRequest)
+                    guard (response as? HTTPURLResponse)?.statusCode == 200, image.count <= 2 * 1024 * 1024,
+                          !Task.isCancelled, account.accountName == name else { return }
+                    avatar = UIImage(data: image)
+                }
+            } catch {
+                // Keep the local account name and placeholder when the profile is unavailable.
+            }
+        }
+        .onAppear { account.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: SteamSignIn.didChange)) { _ in account.refresh() }
+    }
+}
+
+/// Menu destinations shared by the tablet columns and compact navigation.
+private enum LibrarySettingsPage: String, CaseIterable, Identifiable {
+    case steam, runtime, network, display, storage, diagnostics, about
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .steam: return "Steam"
+        case .runtime: return "Runtime"
+        case .network: return "Network Proxy"
+        case .display: return "Pointer & Display"
+        case .storage: return "Storage"
+        case .diagnostics: return "Diagnostics"
+        case .about: return "About"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .steam: return "person.crop.circle.fill"
+        case .runtime: return "cpu"
+        case .network: return "network"
+        case .display: return "display"
+        case .storage: return "externaldrive.fill"
+        case .diagnostics: return "waveform.path.ecg"
+        case .about: return "info.circle"
+        }
+    }
+    var color: Color {
+        switch self {
+        case .steam: return .indigo
+        case .runtime: return .gray
+        case .network: return .blue
+        case .display: return .purple
+        case .storage: return .orange
+        case .diagnostics: return .green
+        case .about: return .gray
+        }
+    }
+    var summary: String {
+        switch self {
+        case .steam: return "Manage your Steam account, Windows client, and game saves."
+        case .runtime: return "Configure JIT, memory and sync, .NET Framework, and Windows runtimes."
+        case .network: return "Configure HTTP or SOCKS5 proxies for iDeck and Windows applications."
+        case .display: return "Adjust pointer controls, desktop wallpaper, and display behavior."
+        case .storage: return "Manage external game folders and the default download location."
+        case .diagnostics: return "Configure logging, appearance, and the developer interface."
+        case .about: return "App information and the people and projects behind iDeck."
+        }
+    }
+    var searchTerms: String {
+        let keywords: String
+        switch self {
+        case .steam: keywords = "account sign in Dock setup downloads screen awake lock Steam Client launcher mode big picture crashhandler64.dll crash reports Steam Cloud saves backup restore"
+        case .runtime: keywords = "ready to play JIT StikDebug built-in pairing LocalDevVPN status Memory+ pool video memory VRAM swap coverage madsync fastsync eco all settings Mono Wine Mono MFC42 Visual C++ DLL"
+        case .network: keywords = "proxy network socks socks5 http shadowsocks Steam Connect"
+        case .display: keywords = "pointer mouse cursor touch trackpad sensitivity desktop wallpaper background image refresh rate ProMotion 120 Hz"
+        case .storage: keywords = "external drive disk folder"
+        case .diagnostics: keywords = "extended logging log appearance liquid metal glass interface developer"
+        case .about: keywords = "credits thanks Kusch Qin kuscholar Will Faust Nick 125hz Jfishin Jesse JesseLovelace Dan Perks danperks bahacan16 spitefulowl meshoklv TheHadesc version license"
+        }
+        return title + " " + summary + " " + keywords
+    }
+}
+
+private struct LibraryCreditsView: View {
+    var body: some View {
+        Form {
+            Section {
+                MadeiraCredit(name: "Kusch Qin", handle: "kuscholar", role: "Created upstream iDeck, the project this fork is based on. iDeck builds on Madeira to run Windows Steam and compatible PC games locally on iOS and iPadOS.")
+                MadeiraCredit(name: "Will Faust", handle: "willfaust", role: "Created Madeira")
+                MadeiraCredit(name: "Nick", handle: "125hz", role: "32-bit game support, the game library and Madeira Dock")
+                MadeiraCredit(name: "Jfishin", handle: "Jfishin", role: "The original native Steam sign-in, library and downloads")
+                MadeiraCredit(name: "Jesse", handle: "JesseLovelace", role: "Steam Cloud saves, faster game launches, and fixes that let more games run")
+                MadeiraCredit(name: "Dan Perks", handle: "danperks", role: "In-app JIT without StikDebug, and pairing without a computer")
+                MadeiraCredit(name: "bahacan16", handle: "bahacan16", role: "Direct3D 12 and DXMT fixes, game launcher windows, per-game settings, PlayStation controllers, and save backups")
+                MadeiraCredit(name: "spitefulowl", handle: "spitefulowl", role: "Wine and FEX runtime fixes, DXMT texture and memory fixes, audio, the swap tier, and library launch options")
+                MadeiraCredit(name: "meshoklv", handle: "meshoklv", role: "Controller fixes for games that ship their own XInput or need focus, touch taps that stay off the mouse, and a crash-guard fix")
+                MadeiraCredit(name: "TheHadesc", handle: "TheHadesc", role: "Madeira Dock starts for games whose Steam launch entries do not start at zero, and a touch gamepad that survives the in-game keyboard")
+            } header: { Text("Credits") } footer: {
+                Text("Madeira is built on Wine, FEX-Emu, DXMT by Feifan He (3Shain) with the Direct3D 9 frontend by David Acevedo (dacevedo12), rpmalloc by Mattias Jansson, StikDebug, StikJIT and idevice. Thank you to everyone who contributes to these projects.")
+            }
+        }
+        .navigationTitle("Credits")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 struct LibraryView: View {
     @ObservedObject private var model = LibraryModel.shared
     @Environment(\.scenePhase) private var scenePhase
@@ -2663,6 +2863,7 @@ struct LibraryView: View {
     @State private var search = ""
     /// The Settings tab's own search text, kept apart from the library's.
     @State private var settingsSearch = ""
+    @State private var settingsPage: LibrarySettingsPage = .runtime
     @State private var focused: UUID?
     @ObservedObject private var controller = LibraryController.shared
     @ObservedObject private var input = InputSettings.shared
@@ -2741,11 +2942,13 @@ struct LibraryView: View {
                 .tabItem { Image(systemName: "gearshape.fill").accessibilityLabel("Settings") }
                 .tag(1)
         }
-        // The system search field (Liquid Glass on iOS 26) in the title's place, left
-        // of the library's buttons, on both tabs; each tab keeps its own text.
-        .background(LibraryNavSearch(text: tab == 0 ? $search : $settingsSearch,
-                                     placeholder: tab == 0 ? "Search your library" : "Search settings")
-            .frame(width: 0, height: 0))
+        // Settings keeps its search in the menu column.
+        .background {
+            if tab == 0 {
+                LibraryNavSearch(text: $search, placeholder: "Search your library")
+                    .frame(width: 0, height: 0)
+            }
+        }
         // Each tab is hosted by the tab bar controller, so a toolbar set inside a tab
         // would not reach the navigation bar: the library's lives here.
         // The title is a large leading toolbar item, level with the library's
@@ -2882,122 +3085,219 @@ struct LibraryView: View {
         guard newTab != tab else { return }
         withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .default) { tab = newTab }
     }
-    /// Settings search: a section shows when the search is empty or matches one of its words.
-    private func settingsShow(_ words: String...) -> Bool {
-        let q = settingsSearch.trimmingCharacters(in: .whitespaces)
-        return q.isEmpty || words.contains { $0.localizedCaseInsensitiveContains(q) || q.localizedCaseInsensitiveContains($0) }
+    private var settingsQuery: String {
+        settingsSearch.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    private var settings: some View {
-        Form {
-            // The status sits on the page, not in a card; JIT is enabled from the
-            // toolbar's Enable JIT button.
-            if settingsShow("ready to play", "JIT", "Memory+", "StikDebug", "status", "Steam Connect") {
-                Section { LibraryStatus().listRowBackground(Color.clear) }
-            }
-            if settingsShow("JIT", "StikDebug", "built-in", "pairing", "LocalDevVPN") {
-                JITSettingsSection()
-            }
-            if settingsShow("proxy", "network", "socks", "socks5", "http", "shadowsocks") {
-                NetworkProxySettingsSection()
-            }
-            if settingsShow("pointer", "mouse", "cursor", "touch", "trackpad", "sensitivity") {
-                Section("Pointer") { LibraryPointerSettings() }
-            }
-            if settingsShow("desktop", "wallpaper", "background", "image") {
-                Section("Desktop") {
-                    NavigationLink { DesktopWallpaperSettings() } label: {
-                        Label("Wallpaper", systemImage: "photo")
-                    }
-                }
-            }
-            if MadeiraConfig.flag("MADEIRA_RUNTIME_SETTINGS") {
-                if settingsShow("display", "refresh", "rate", "ProMotion", "120 Hz") { DisplayRateSettings() }
-                if settingsShow("memory", "JIT pool", "pool", "video memory", "VRAM", "swap", "coverage", "madsync", "sync", "eco", "all settings") {
-                    RuntimeMemorySyncSettings(open: { settingsSheet = $0 }, refresh: settingsRefresh)
-                }
-            }
-            if IDeckState.enabled, settingsShow("Steam", "iDeck", "big picture", "launcher", "client", "mode", "crashhandler64.dll", "crash reports") {
-                Section {
-                    Picker("Launch mode", selection: $ideck.bigPictureMode) {
-                        Text("Desktop Mode (Normal)").tag(false)
-                        Text("Big Picture Mode").tag(true)
-                    }
-                    Toggle("Open Steam automatically", isOn: $ideck.autoStart)
-                    Toggle("Disable crashhandler64.dll", isOn: Binding(get: { disableSteamCrashHandler }, set: { on in
-                        if MadeiraConfig.set("env.MADEIRA_DISABLE_STEAM_CRASHHANDLER", on ? "1" : "0") {
-                            disableSteamCrashHandler = on
-                        } else { model.error = "Could not save the Steam crash-handler setting." }
-                    }))
-                    .disabled(Bundle.main.object(forInfoDictionaryKey: "IDeckSteamCrashHandlerPolicySupported") as? Bool == false || wine_process_is_running() != 0 || wineserver_is_running() != 0)
-                    Button {
-                        ideckAdvanced = false
-                    } label: {
-                        Label("Open Steam Launcher", systemImage: "gamecontroller")
-                    }
-                } header: {
-                    Text("Steam Client")
-                } footer: {
-                    Text("Desktop mode runs genuine Windows Steam without the gamepad UI overhead. Big Picture mode provides the controller-optimized interface.")
-                    if Bundle.main.object(forInfoDictionaryKey: "IDeckSteamCrashHandlerPolicySupported") as? Bool == false {
-                        Text("This historical diagnostic runtime does not support the crashhandler64.dll switch. Use the standard build to test this workaround.")
-                    } else {
-                        Text("Disabling crashhandler64.dll bypasses a Steam initialization hang but reduces crash reporting. On by default, for Steam/Dock launches only; DLL files are unchanged. Restart iDeck first if a session already ran. Restore a manually renamed DLL before testing this switch.")
-                    }
-                }
-            }
-            if SteamSettingsSection.shown, settingsShow("Steam", "Dock", "sign in", "account", "setup", "downloads", "screen", "awake", "lock") {
-                SteamSettingsSection(open: { settingsSheet = $0 })
-            }
-            if settingsShow("Steam Cloud", "Cloud", "sync", "saves", "backup", "restore", "save games") { SavesSection() }
-            if settingsShow("Storage", "External", "drive", "disk", "folder") { ExternalStorageSection() }
-            if settingsShow(".NET", "Mono", "Wine Mono", "framework", "download") { WineMonoSettingsSection() }
-            if settingsShow("Windows runtimes", "MFC42", "Visual C++", "DLL", "runtime") { LegacyRuntimeSettingsSection() }
-            // Search: the matching options of All settings, editable here.
-            if !settingsSearch.trimmingCharacters(in: .whitespaces).isEmpty {
-                SettingsSearchResults(query: settingsSearch.trimmingCharacters(in: .whitespaces), refresh: settingsRefresh)
-            }
-            if settingsShow("diagnostics", "extended logging", "logging", "log", "appearance", "liquid metal", "metal", "glass", "interface", "developer") {
-                Section {
-                    Toggle("Extended logging", isOn: $input.diagnostics)
-                    Toggle("Liquid metal", isOn: $liquidMetal.on)
-                    Toggle("Use developer interface", isOn: Binding(get: { developerUI }, set: { on in
-                        developerUI = on; FrontendChoice.choose(new: !on); restartNotice = true
-                    }))
-                } header: { Text("Diagnostics") } footer: {
-                    Text("Liquid metal adds flowing chrome to the bars and Desktop button; off, they use the system's Liquid Glass. The developer interface opens Madeira's original diagnostic screen after restarting the app.")
-                }
-            }
-            // Credits, last on the Settings page.
-            if settingsShow("credits", "thanks", "Will Faust", "Nick", "125hz", "Jfishin", "Jesse", "JesseLovelace", "Dan Perks", "danperks", "bahacan16", "spitefulowl", "meshoklv", "TheHadesc") {
-                Section {
-                    MadeiraCredit(name: "Will Faust", handle: "willfaust", role: "Created Madeira")
-                    MadeiraCredit(name: "Nick", handle: "125hz", role: "32-bit game support, the game library and Madeira Dock")
-                    MadeiraCredit(name: "Jfishin", handle: "Jfishin", role: "The original native Steam sign-in, library and downloads")
-                    MadeiraCredit(name: "Jesse", handle: "JesseLovelace", role: "Steam Cloud saves, faster game launches, and fixes that let more games run")
-                    MadeiraCredit(name: "Dan Perks", handle: "danperks", role: "In-app JIT without StikDebug, and pairing without a computer")
-                    MadeiraCredit(name: "bahacan16", handle: "bahacan16", role: "Direct3D 12 and DXMT fixes, game launcher windows, per-game settings, PlayStation controllers, and save backups")
-                    MadeiraCredit(name: "spitefulowl", handle: "spitefulowl", role: "Wine and FEX runtime fixes, DXMT texture and memory fixes, audio, the swap tier, and library launch options")
-                    MadeiraCredit(name: "meshoklv", handle: "meshoklv", role: "Controller fixes for games that ship their own XInput or need focus, touch taps that stay off the mouse, and a crash-guard fix")
-                    MadeiraCredit(name: "TheHadesc", handle: "TheHadesc", role: "Madeira Dock starts for games whose Steam launch entries do not start at zero, and a touch gamepad that survives the in-game keyboard")
-                } header: { Text("Credits") } footer: {
-                    Text("Madeira is built on Wine, FEX-Emu, DXMT by Feifan He (3Shain) with the Direct3D 9 frontend by David Acevedo (dacevedo12), rpmalloc by Mattias Jansson, StikDebug, StikJIT and idevice. Thank you to everyone who contributes to these projects.")
-                }
+    private var matchingSettingsPages: [LibrarySettingsPage] {
+        LibrarySettingsPage.allCases.filter { page in
+            if settingsQuery.isEmpty || page.searchTerms.localizedCaseInsensitiveContains(settingsQuery) { return true }
+            return page == .runtime && MadeiraConfig.flag("MADEIRA_RUNTIME_SETTINGS") && ConfigCatalog.generated.contains {
+                [$0.key, $0.title, $0.note, $0.category].contains { $0.localizedCaseInsensitiveContains(settingsQuery) }
             }
         }
+    }
+    private var settings: some View {
+        GeometryReader { viewport in
+            if viewport.size.width >= 700 {
+                HStack(spacing: 0) {
+                    settingsMenu(wide: true)
+                        .frame(width: min(360, max(300, viewport.size.width * 0.29)))
+                    Divider()
+                    NavigationStack {
+                        if matchingSettingsPages.isEmpty {
+                            ContentUnavailableView.search(text: settingsQuery)
+                        } else {
+                            settingsDetail(settingsPage)
+                        }
+                    }
+                    // Each menu destination owns its navigation history.
+                    .id(settingsPage)
+                    .frame(maxWidth: .infinity)
+                }
+            } else {
+                settingsMenu(wide: false)
+            }
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
         .alert("Restart Madeira", isPresented: $restartNotice) {
             Button("OK", role: .cancel) {}
         } message: {
             Text("Close Madeira from the app switcher and open it again to switch interfaces.")
         }
-        // The Settings sheets hang off the Form, never off one of its rows: a Form
-        // may rebuild its rows while a sheet slides up over it, and a sheet whose
-        // owning row is rebuilt closes again at once.
+        // Presentation stays on the stable settings container as pages and rows change.
         .sheet(item: $settingsSheet, onDismiss: { settingsRefresh += 1 }) { sheet in
             switch sheet {
             case .allSettings: AllSettingsView()
             case .steamSignIn: SteamSignInView()
             case .dock: MadeiraDockView(start: startDock)
             }
+        }
+    }
+    private func settingsMenu(wide: Bool) -> some View {
+        List {
+            if matchingSettingsPages.contains(.steam) {
+                Section {
+                    settingsMenuItem(.steam, wide: wide) { SteamSettingsAccountRow() }
+                }
+            }
+            Section {
+                ForEach(matchingSettingsPages.filter { $0 != .steam }) { page in
+                    settingsMenuItem(page, wide: wide) {
+                        Label {
+                            Text(page.title)
+                        } icon: {
+                            Image(systemName: page.symbol)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.white)
+                                .frame(width: 30, height: 30)
+                                .background(page.color, in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            if matchingSettingsPages.isEmpty {
+                ContentUnavailableView.search(text: settingsQuery)
+                    .listRowBackground(Color.clear)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("Settings").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Search settings", text: $settingsSearch)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .submitLabel(.search)
+                    if !settingsSearch.isEmpty {
+                        Button { settingsSearch = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }
+                        .accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(10)
+                .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+            }
+            .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 8)
+            .background(Color(uiColor: .systemGroupedBackground))
+        }
+        .onChange(of: settingsSearch) { _, _ in
+            if !matchingSettingsPages.contains(settingsPage), let first = matchingSettingsPages.first {
+                settingsPage = first
+            }
+        }
+    }
+    @ViewBuilder private func settingsMenuItem<Content: View>(_ page: LibrarySettingsPage, wide: Bool,
+                                                             @ViewBuilder content: () -> Content) -> some View {
+        if wide {
+            Button { settingsPage = page } label: {
+                content().frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .listRowBackground(settingsPage == page ? Color.accentColor.opacity(0.14) : Color(uiColor: .secondarySystemGroupedBackground))
+            .accessibilityAddTraits(settingsPage == page ? [.isSelected] : [])
+        } else {
+            NavigationLink { settingsDetail(page) } label: { content() }
+        }
+    }
+    private func settingsDetail(_ page: LibrarySettingsPage) -> some View {
+        Form {
+            Section {
+                VStack(alignment: .leading, spacing: 12) {
+                    Image(systemName: page.symbol)
+                        .font(.system(size: 30, weight: .medium)).foregroundStyle(.white)
+                        .frame(width: 60, height: 60)
+                        .background(page.color, in: RoundedRectangle(cornerRadius: 14))
+                        .accessibilityHidden(true)
+                    Text(page.title).font(.title2.bold())
+                    Text(page.summary).foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 12)
+            }
+            switch page {
+            case .steam:
+                if SteamSettingsSection.shown { SteamSettingsSection(open: { settingsSheet = $0 }) }
+                if IDeckState.enabled { steamClientSettings }
+                SavesSection()
+            case .runtime:
+                Section { LibraryStatus().listRowBackground(Color.clear) }
+                JITSettingsSection()
+                if MadeiraConfig.flag("MADEIRA_RUNTIME_SETTINGS") {
+                    RuntimeMemorySyncSettings(open: { settingsSheet = $0 }, refresh: settingsRefresh)
+                    if !settingsQuery.isEmpty {
+                        SettingsSearchResults(query: settingsQuery, refresh: settingsRefresh)
+                    }
+                }
+                WineMonoSettingsSection()
+                LegacyRuntimeSettingsSection()
+            case .network:
+                NetworkProxySettingsSection()
+            case .display:
+                Section("Pointer") { LibraryPointerSettings() }
+                DesktopWallpaperSettings()
+                if MadeiraConfig.flag("MADEIRA_RUNTIME_SETTINGS") { DisplayRateSettings() }
+            case .storage:
+                ExternalStorageSection()
+            case .diagnostics:
+                diagnosticSettings
+            case .about:
+                Section("iDeck") {
+                    LabeledContent("Version", value: LibraryBuildIdentity.current)
+                    Text("Run Windows Steam and compatible PC games locally on iOS and iPadOS, powered by Madeira, Wine, FEX-Emu, and DXMT.")
+                        .foregroundStyle(.secondary)
+                    Link("Project on GitHub", destination: URL(string: "https://github.com/LxnChan/iDeck")!)
+                }
+                Section {
+                    NavigationLink { LibraryCreditsView() } label: {
+                        Label("Credits", systemImage: "person.2.fill")
+                    }
+                }
+            }
+        }
+        .navigationTitle(page.title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+    private var steamClientSettings: some View {
+        Section {
+            Picker("Launch mode", selection: $ideck.bigPictureMode) {
+                Text("Desktop Mode (Normal)").tag(false)
+                Text("Big Picture Mode").tag(true)
+            }
+            Toggle("Open Steam automatically", isOn: $ideck.autoStart)
+            Toggle("Disable crashhandler64.dll", isOn: Binding(get: { disableSteamCrashHandler }, set: { on in
+                if MadeiraConfig.set("env.MADEIRA_DISABLE_STEAM_CRASHHANDLER", on ? "1" : "0") {
+                    disableSteamCrashHandler = on
+                } else { model.error = "Could not save the Steam crash-handler setting." }
+            }))
+            .disabled(Bundle.main.object(forInfoDictionaryKey: "IDeckSteamCrashHandlerPolicySupported") as? Bool == false || wine_process_is_running() != 0 || wineserver_is_running() != 0)
+            Button {
+                ideckAdvanced = false
+            } label: {
+                Label("Open Steam Launcher", systemImage: "gamecontroller")
+            }
+        } header: {
+            Text("Steam Client")
+        } footer: {
+            Text("Desktop mode runs genuine Windows Steam without the gamepad UI overhead. Big Picture mode provides the controller-optimized interface.")
+            if Bundle.main.object(forInfoDictionaryKey: "IDeckSteamCrashHandlerPolicySupported") as? Bool == false {
+                Text("This historical diagnostic runtime does not support the crashhandler64.dll switch. Use the standard build to test this workaround.")
+            } else {
+                Text("Disabling crashhandler64.dll bypasses a Steam initialization hang but reduces crash reporting. On by default, for Steam/Dock launches only; DLL files are unchanged. Restart iDeck first if a session already ran. Restore a manually renamed DLL before testing this switch.")
+            }
+        }
+    }
+    private var diagnosticSettings: some View {
+        Section {
+            Toggle("Extended logging", isOn: $input.diagnostics)
+            Toggle("Liquid metal", isOn: $liquidMetal.on)
+            Toggle("Use developer interface", isOn: Binding(get: { developerUI }, set: { on in
+                developerUI = on; FrontendChoice.choose(new: !on); restartNotice = true
+            }))
+        } header: { Text("Diagnostics") } footer: {
+            Text("Liquid metal adds flowing chrome to the bars and Desktop button; off, they use the system's Liquid Glass. The developer interface opens Madeira's original diagnostic screen after restarting the app.")
         }
     }
     private var library: some View {
@@ -4351,37 +4651,33 @@ private struct DesktopWallpaperSettings: View {
     @State private var error: String?
 
     var body: some View {
-        Form {
-            Section {
-                if let preview {
-                    Image(uiImage: preview)
-                        .resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 220)
-                        .accessibilityLabel("Selected wallpaper")
-                } else {
-                    Color(red: 0, green: 0.502, blue: 0.502)
-                        .frame(height: 160).accessibilityLabel("Default desktop background")
-                }
-                Button("Choose Image from Files", systemImage: "photo") { importing = true }
-                if busy { ProgressView("Importing image…") }
-                Picker("Display style", selection: $style) {
-                    Text("Fill").tag("fill")
-                    Text("Fit").tag("fit")
-                    Text("Tile").tag("tile")
-                }
-                Button("Restore Default Background", role: .destructive) {
-                    do {
-                        try DesktopWallpaperStorage.remove()
-                        style = "fill"
-                        refresh()
-                    } catch { self.error = error.localizedDescription }
-                }.disabled(preview == nil)
-            } footer: {
-                Text("Used for all Desktop sessions, including games launched in Desktop mode. Fill crops the image to cover the desktop. Fit shows the entire image. Tile repeats the image. Your selection is saved for future sessions. To use a photo, save it to Files first.")
+        Section {
+            if let preview {
+                Image(uiImage: preview)
+                    .resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 220)
+                    .accessibilityLabel("Selected wallpaper")
+            } else {
+                Color(red: 0, green: 0.502, blue: 0.502)
+                    .frame(height: 160).accessibilityLabel("Default desktop background")
             }
-            .disabled(busy)
+            Button("Choose Image from Files", systemImage: "photo") { importing = true }
+            if busy { ProgressView("Importing image…") }
+            Picker("Display style", selection: $style) {
+                Text("Fill").tag("fill")
+                Text("Fit").tag("fit")
+                Text("Tile").tag("tile")
+            }
+            Button("Restore Default Background", role: .destructive) {
+                do {
+                    try DesktopWallpaperStorage.remove()
+                    style = "fill"
+                    refresh()
+                } catch { self.error = error.localizedDescription }
+            }.disabled(preview == nil)
+        } header: { Text("Desktop Wallpaper") } footer: {
+            Text("Used for all Desktop sessions, including games launched in Desktop mode. Fill crops the image to cover the desktop. Fit shows the entire image. Tile repeats the image. Your selection is saved for future sessions. To use a photo, save it to Files first.")
         }
-        .navigationTitle("Desktop Wallpaper")
-        .navigationBarTitleDisplayMode(.inline)
+        .disabled(busy)
         .onAppear { refresh() }
         .onChange(of: style) { _, _ in winios_reload_desktop_wallpaper() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.image]) { result in

@@ -21,11 +21,14 @@ loader = (ROOT / 'build/ntdll-unix/loader_ios.c').read_text(encoding='utf-8')
 workflow = (ROOT / '.github/workflows/build-ipa.yml').read_text(encoding='utf-8')
 historical = (ROOT / 'tools/build/build-runtime223.py').read_text(encoding='utf-8')
 
-settings = library[library.index('Toggle("Open Steam automatically"'):library.index('// Credits, last on the Settings page.')]
+settings = library[library.index('    private var steamClientSettings:'):library.index('    private var library: some View {')]
 assert settings.count('Text("Diagnostics")') == 1
 assert 'Text("Appearance")' not in library and 'Text("Interface")' not in library
-assert settings.index('SettingsSearchResults(') < settings.index('Toggle("Extended logging"')
-assert 'Section {' not in settings[settings.index('Text("Diagnostics")'):]
+details = library[library.index('    private func settingsDetail('):library.index('    private var steamClientSettings:')]
+steam_page = details[details.index('case .steam:'):details.index('case .runtime:')]
+assert 'SteamSettingsSection(' in steam_page and 'steamClientSettings' in steam_page and 'SavesSection()' in steam_page
+assert 'case .diagnostics:\n                diagnosticSettings' in details
+assert 'SettingsSearchResults(' in details
 for option in ('Extended logging', 'Liquid metal', 'Use developer interface'):
     assert settings.count(f'Toggle("{option}"') == 1
 assert 'FrontendChoice.choose(new: !on); restartNotice = true' in settings
@@ -126,6 +129,7 @@ int main(void) {
 '''
 
 identity = library[library.index('enum LibraryBuildIdentity {'):library.index('\n/// Two compact lines')]
+profile = library[library.index('private struct SteamSettingsProfile {'):library.index('private struct SteamSettingsAccountRow:')]
 swift_test = r'''
 let full = "ABCDEF0" + String(repeating: "1", count: 33)
 assert(LibraryBuildIdentity.label(["CFBundleShortVersionString": "0.1.3", "CFBundleVersion": "237",
@@ -137,6 +141,38 @@ for bad in ["", "123456", "ggggggg", full + "a", " abcdef0", "abcdef0\n"] {
 assert(LibraryBuildIdentity.label(["IDeckSourceCommit": "123abcd"]).hasSuffix(" · 123abcd"))
 assert(LibraryBuildIdentity.label(["CFBundleVersion": 237, "IDeckSourceCommit": false]).hasSuffix("(unknown) · local"))
 print("PASS: installed version/build/commit identity, invalid metadata and local fallback")
+
+func token(_ claims: String) -> String {
+    let payload = Data(claims.utf8).base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
+    return "header." + payload + ".signature"
+}
+assert(SteamSettingsProfile.steamID(refreshToken: token(#"{"sub":"76561198000000000"}"#)) == 76561198000000000)
+for bad in ["", "a.b", "a.!.b", token(#"{"sub":"0"}"#), token(#"{"sub":"abc"}"#), token("{}"), token("[]")] {
+    assert(SteamSettingsProfile.steamID(refreshToken: bad) == nil)
+}
+let xml = """
+<profile><steamID64>76561198000000000</steamID64><steamID><![CDATA[Player & Friends]]></steamID>
+<avatarFull>https://avatars.akamai.steamstatic.com/test_full.jpg</avatarFull>
+<group><steamID>Wrong player</steamID></group></profile>
+"""
+let metadata = SteamSettingsProfile.parse(Data(xml.utf8), steamID: 76561198000000000)
+assert(metadata?.name == "Player & Friends")
+assert(metadata?.avatarURL?.host == "avatars.akamai.steamstatic.com")
+assert(SteamSettingsProfile.parse(Data(xml.utf8), steamID: 76561198000000001) == nil)
+for bad in ["<html>Unavailable</html>", "<profile>", xml.replacingOccurrences(of: "Player & Friends", with: " ")] {
+    assert(SteamSettingsProfile.parse(Data(bad.utf8), steamID: 76561198000000000) == nil)
+}
+for host in ["untrusted.example", "steamstatic.com.untrusted.example"] {
+    let input = xml.replacingOccurrences(of: "avatars.akamai.steamstatic.com", with: host)
+    let result = SteamSettingsProfile.parse(Data(input.utf8), steamID: 76561198000000000)
+    assert(result?.name == "Player & Friends" && result?.avatarURL == nil)
+}
+let insecure = xml.replacingOccurrences(of: "https://", with: "http://")
+assert(SteamSettingsProfile.parse(Data(insecure.utf8), steamID: 76561198000000000)?.avatarURL == nil)
+assert(SteamSettingsProfile.parse(Data(repeating: 32, count: 256 * 1024 + 1), steamID: 1) == nil)
+print("PASS: Steam profile identity, CDATA, invalid responses, avatar URLs, and metadata limits")
 '''
 
 with tempfile.TemporaryDirectory(prefix='ideck-steam-crashhandler-') as directory:
@@ -153,7 +189,7 @@ with tempfile.TemporaryDirectory(prefix='ideck-steam-crashhandler-') as director
     swiftc = compiler('swiftc')
     if swiftc:
         source = directory / 'main.swift'
-        source.write_text('import Foundation\n' + identity + swift_test, encoding='utf-8')
+        source.write_text('import Foundation\n' + identity + profile + swift_test, encoding='utf-8')
         binary = directory / 'identity-check'
         subprocess.run([swiftc, '-module-cache-path', str(directory / 'module-cache'),
                         str(source), '-o', str(binary)], check=True)
