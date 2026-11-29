@@ -202,6 +202,10 @@ final class SteamOwnedLibrary: ObservableObject {
         var isChecking = false
         var verification: SteamInstallRecovery.Progress?
         var verificationID: UUID?
+        var currentVerification: SteamInstallRecovery.Progress? {
+            if isChecking { return verification }
+            return state == .active ? progress.verification : nil
+        }
     }
     @Published private(set) var downloads: [Int: Download] = [:]
     private var queue: [Int] = []

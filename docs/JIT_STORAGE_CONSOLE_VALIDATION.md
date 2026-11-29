@@ -8,6 +8,9 @@ separate from the checkpoint and commits. No release was created for the tag.
 Follow-up checkpoint: annotated tag
 `checkpoint/20261129-storage-add-verify-progress` at
 `ef93e572cb7fd42dcb58d88085450bd69c090b16`, pushed before the follow-up edits.
+Verification display checkpoint: annotated tag
+`checkpoint/20261129-verification-state-lifetime` at
+`0ca61bcabc1d32671941317b2e4554da57dfa923`, also pushed before editing.
 
 ## JIT failure attribution
 
@@ -49,6 +52,8 @@ publish progress, throttled to five updates per second plus start/completion.
 The game details, artwork overlay, and active background download progress use
 these values. Internal and external resumed installs share the preparation path.
 Late updates from a cancelled or replaced operation are rejected.
+Paused, queued, and failed downloads hide stale preparation progress; an active
+automatic recovery audit still shows progress while its download is paused.
 
 ## Console cell width
 

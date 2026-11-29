@@ -816,8 +816,8 @@ struct SteamGameCell: View {
         if let download {
             ZStack {
                 Color.black.opacity(0.45)
-                if download.isChecking || download.progress.verification != nil {
-                    ProgressView(value: (download.verification ?? download.progress.verification)?.fraction)
+                if download.isChecking || download.currentVerification != nil {
+                    ProgressView(value: download.currentVerification?.fraction)
                         .progressViewStyle(.circular).tint(.yellow)
                 } else {
                     switch download.state {
@@ -836,7 +836,7 @@ struct SteamGameCell: View {
 /// Progress, speed and the state of one download.
 struct SteamDownloadStatus: View {
     let download: SteamOwnedLibrary.Download
-    private var verification: SteamInstallRecovery.Progress? { download.verification ?? download.progress.verification }
+    private var verification: SteamInstallRecovery.Progress? { download.currentVerification }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if download.isChecking || verification != nil {

@@ -328,6 +328,16 @@ func checkSpacePreparation(apps: URL) throws {
         while pausing.hasRecoveryChecks { try await Task.sleep(nanoseconds: 1_000_000) }
         check(closed && pausing.downloads[900]?.isChecking == false,
               "storage unlocks only after the audit closes, and the download can resume")
+        var progressState = Owner.Download(state: .active)
+        let halfway = SteamInstallRecovery.Progress(checkedBytes: 5, totalBytes: 10, checkedChunks: 1, totalChunks: 2)
+        progressState.progress.verification = halfway
+        check(progressState.currentVerification == halfway, "an active resume shows preparation verification progress")
+        for state in [Owner.Download.State.paused, .queued, .failed("Stopped")] {
+            progressState.state = state
+            check(progressState.currentVerification == nil, "a stopped download never displays stale verification progress")
+        }
+        progressState.state = .paused; progressState.isChecking = true; progressState.verification = halfway
+        check(progressState.currentVerification == halfway, "automatic recovery shows progress while the download itself is paused")
         print("PASS: pausing automatic recovery waits for worker completion before unlocking storage")
         let fm = FileManager.default
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
