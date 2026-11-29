@@ -816,12 +816,17 @@ struct SteamGameCell: View {
         if let download {
             ZStack {
                 Color.black.opacity(0.45)
-                switch download.state {
-                case .active:
-                    ProgressView(value: download.progress.fraction).progressViewStyle(.circular).tint(.white)
-                case .queued: Image(systemName: "clock").font(.title2).foregroundStyle(.white)
-                case .paused: Image(systemName: "pause.circle.fill").font(.title).foregroundStyle(.white)
-                case .failed: Image(systemName: "exclamationmark.triangle.fill").font(.title2).foregroundStyle(.yellow)
+                if download.isChecking || download.progress.verification != nil {
+                    ProgressView(value: (download.verification ?? download.progress.verification)?.fraction)
+                        .progressViewStyle(.circular).tint(.yellow)
+                } else {
+                    switch download.state {
+                    case .active:
+                        ProgressView(value: download.progress.fraction).progressViewStyle(.circular).tint(.white)
+                    case .queued: Image(systemName: "clock").font(.title2).foregroundStyle(.white)
+                    case .paused: Image(systemName: "pause.circle.fill").font(.title).foregroundStyle(.white)
+                    case .failed: Image(systemName: "exclamationmark.triangle.fill").font(.title2).foregroundStyle(.yellow)
+                    }
                 }
             }
         }
@@ -831,12 +836,21 @@ struct SteamGameCell: View {
 /// Progress, speed and the state of one download.
 struct SteamDownloadStatus: View {
     let download: SteamOwnedLibrary.Download
+    private var verification: SteamInstallRecovery.Progress? { download.verification ?? download.progress.verification }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ProgressView(value: download.progress.fraction)
+            if download.isChecking || verification != nil {
+                if let progress = verification {
+                    ProgressView(value: progress.fraction)
+                } else {
+                    ProgressView("Preparing verification…")
+                }
+            } else {
+                ProgressView(value: download.progress.fraction)
+            }
             Text(caption).font(.caption).foregroundStyle(.secondary).monospacedDigit()
             if download.isChecking {
-                Label("Verifying downloaded files. Resume will be available when verification finishes.", systemImage: "exclamationmark.triangle.fill")
+                Label("Resume will be available when verification finishes.", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.yellow)
             } else if let recovery = download.recovery {
                 Text(recovery).font(.caption).foregroundStyle(.secondary)
@@ -844,6 +858,13 @@ struct SteamDownloadStatus: View {
         }
     }
     private var caption: String {
+        if download.isChecking || verification != nil {
+            guard let progress = verification else { return "Reading verification information…" }
+            let percent = Int(progress.fraction * 100)
+            let checked = ByteCountFormatter.string(fromByteCount: Int64(clamping: progress.checkedBytes), countStyle: .file)
+            let total = ByteCountFormatter.string(fromByteCount: Int64(clamping: progress.totalBytes), countStyle: .file)
+            return "Verifying \(percent)% · \(checked) of \(total) · \(progress.checkedChunks) of \(progress.totalChunks) blocks checked"
+        }
         let p = download.progress
         switch download.state {
         case .queued: return "Waiting to start…"

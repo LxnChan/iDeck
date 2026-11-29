@@ -72,20 +72,20 @@ struct ExternalStorageSettings: View {
         Form {
             Section {
                 Button { choosing = true } label: { Label("Add or reauthorize folder", systemImage: "folder.badge.plus") }
-                    .disabled(!storage.canChange)
-                if storage.busy || storage.checking { ProgressView("Checking folder access…") }
+                if storage.adding { ProgressView("Adding external folder…") }
+                else if storage.busy || storage.checking { ProgressView("Checking folder access…") }
                 if let reason = storage.changeBlockedReason {
                     Text(reason).font(.caption).foregroundStyle(.secondary)
                 }
                 if steam.hasRecoveryChecks {
-                    Button("Pause download checks to manage folders") { steam.pauseRecoveryChecks() }
+                    Button("Pause verification") { steam.pauseRecoveryChecks() }
                         .disabled(steam.recoveryChecksPaused)
                 } else if steam.recoveryChecksPaused {
                     Text("Download checks are paused. Resume a download on its game page to verify and continue it.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("Add up to 16 separate, non-overlapping folders from connected external drives. Their contents appear under C:\\External. Files stay on those drives. Reauthorizing the same folder keeps its game paths.")
+                Text("You can add folders at any time, including during games, downloads, and verification. Add up to 16 separate, non-overlapping folders from connected external drives. Their contents appear under C:\\External. Reauthorizing the same folder keeps its game paths.")
             }
             ForEach(storage.records) { record in
                 Section(record.name) {

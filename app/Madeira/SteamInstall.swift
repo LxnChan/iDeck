@@ -41,6 +41,15 @@ enum SteamInstallRecovery {
         var files: [File]
     }
     struct Audit: Equatable, Sendable { var verified = 0; var damagedOrMissing = 0 }
+    struct Progress: Equatable, Sendable {
+        var checkedBytes: UInt64 = 0
+        var totalBytes: UInt64 = 0
+        var checkedChunks = 0
+        var totalChunks = 0
+        var fraction: Double {
+            totalBytes > 0 ? min(1, Double(checkedBytes) / Double(totalBytes)) : 1
+        }
+    }
     nonisolated static func save(_ snapshot: Snapshot, at url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = PropertyListEncoder()
@@ -48,7 +57,8 @@ enum SteamInstallRecovery {
         try encoder.encode(snapshot).write(to: url, options: .atomic)
     }
     nonisolated static func audit(at url: URL, library: String, steamApps: URL,
-                                  checkStorage: () throws -> Void, hash: (Data) -> Data) throws -> Audit {
+                                  checkStorage: () throws -> Void, hash: (Data) -> Data,
+                                  progress: (Progress) -> Void = { _ in }) throws -> Audit {
         let source = URL(fileURLWithPath: url.path)
         guard (try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= 64 << 20 else {
             throw SteamFileError.invalid("Recovery information is too large. Resume to verify the download with Steam.")
@@ -59,6 +69,14 @@ enum SteamInstallRecovery {
             throw SteamFileError.invalid("Recovery information is invalid. Resume to verify the download with Steam.")
         }
         var result = Audit(), folded: [String: String] = [:]
+        var status = Progress()
+        for file in snapshot.files {
+            try Task.checkCancellation()
+            status.totalChunks += file.chunks.count
+            for chunk in file.chunks { status.totalBytes += UInt64(chunk.length) }
+        }
+        progress(status)
+        var lastReport = ProcessInfo.processInfo.systemUptime
         let root = steamApps.resolvingSymlinksInPath().standardizedFileURL
         let install = root.appendingPathComponent("common/" + snapshot.folder)
         for file in snapshot.files {
@@ -85,9 +103,17 @@ enum SteamInstallRecovery {
                 #endif
                 if matched { result.verified += 1 }
                 else { result.damagedOrMissing += 1 }
+                status.checkedBytes += UInt64(chunk.length)
+                status.checkedChunks += 1
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastReport >= 0.2, status.checkedChunks < status.totalChunks {
+                    progress(status)
+                    lastReport = now
+                }
             }
         }
         try checkStorage()
+        progress(status)
         return result
     }
     nonisolated static func matches(_ chunk: Chunk, at url: URL, hash: (Data) -> Data) -> Bool {

@@ -20,10 +20,11 @@ struct SteamDownloadProgress: Equatable, Sendable {
     /// previous attempt.
     var doneBytes: UInt64 = 0
     var bytesPerSecond: Double = 0
+    var verification: SteamInstallRecovery.Progress?
 
     var fraction: Double { totalBytes > 0 ? min(1, Double(doneBytes) / Double(totalBytes)) : 0 }
     var remainingTime: String? {
-        guard bytesPerSecond.isFinite, bytesPerSecond > 0, totalBytes > doneBytes else { return nil }
+        guard verification == nil, bytesPerSecond.isFinite, bytesPerSecond > 0, totalBytes > doneBytes else { return nil }
         return Self.duration(Double(totalBytes - doneBytes) / bytesPerSecond)
     }
     static func duration(_ seconds: Double) -> String? {
@@ -67,6 +68,7 @@ final class DepotDownloader {
     private let maxConcurrentChunks = 8
     private let attemptsPerChunk = 5
     private let hostPoolSize = 6
+    private var preparationID: UUID?
 
     private nonisolated static func makeHTTP() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
@@ -175,6 +177,9 @@ final class DepotDownloader {
 
         // 2. Prepare files and load journals off the main actor.
         try await validateStorage()
+        let preparationID = UUID()
+        self.preparationID = preparationID
+        defer { if self.preparationID == preparationID { self.preparationID = nil } }
         let preparation = Task.detached(priority: .userInitiated) {
             if let recoveryURL {
                 var files: [SteamInstallRecovery.File] = [], folded: [String: String] = [:]
@@ -189,9 +194,18 @@ final class DepotDownloader {
                 }
                 try SteamInstallRecovery.save(.init(library: recoveryLibrary, folder: folderName, files: files), at: recoveryURL)
             }
-            return try Self.prepare(plans: plans, steamApps: steamApps, installURL: installURL, journalDir: journalDir)
+            return try Self.prepare(plans: plans, steamApps: steamApps, installURL: installURL, journalDir: journalDir,
+                progress: { [weak self] value in
+                    Task { @MainActor in
+                        guard self?.preparationID == preparationID else { return }
+                        var update = SteamDownloadProgress()
+                        update.verification = value
+                        report(update)
+                    }
+                })
         }
         let prepared = try await withTaskCancellationHandler { try await preparation.value } onCancel: { preparation.cancel() }
+        self.preparationID = nil
         try Task.checkCancellation()
         state.totalBytes = prepared.totalBytes
         state.doneBytes = prepared.doneBytes
@@ -362,10 +376,24 @@ final class DepotDownloader {
         if available < needed { throw SteamError.insufficientDiskSpace(needed: needed, available: available) }
     }
 
-    private nonisolated static func prepare(plans: [DepotPlan], steamApps: URL, installURL: URL, journalDir: URL) throws -> Prepared {
+    private nonisolated static func prepare(plans: [DepotPlan], steamApps: URL, installURL: URL, journalDir: URL,
+                                            progress: ((SteamInstallRecovery.Progress) -> Void)? = nil) throws -> Prepared {
         let fm = FileManager.default
         var result = Prepared()
         var folded: [String: String] = [:]   // lowercased relative dir -> first spelling
+        var status = SteamInstallRecovery.Progress(), verificationPaths: [String: String] = [:]
+        for plan in plans {
+            for file in plan.manifest.files {
+                try Task.checkCancellation()
+                guard file.flags & 0x200 == 0,
+                      SteamInstallFiles.safeRelativePath(file.filename, folded: &verificationPaths) != nil,
+                      !file.isDirectory else { continue }
+                status.totalChunks += file.chunks.count
+                for chunk in file.chunks { status.totalBytes += UInt64(chunk.uncompressedSize) }
+            }
+        }
+        progress?(status)
+        var lastReport = ProcessInfo.processInfo.systemUptime
         let journalNames = Set(plans.map { "depot_\($0.depotID)_\($0.manifestGID).journal" })
         // A journal for an older manifest describes different file contents.
         for name in (try? fm.contentsOfDirectory(atPath: journalDir.path)) ?? [] where !journalNames.contains(name) {
@@ -413,6 +441,13 @@ final class DepotDownloader {
                         pending.append(item)
                         pendingBytes += UInt64(chunk.uncompressedSize)
                     }
+                    status.checkedBytes += UInt64(chunk.uncompressedSize)
+                    status.checkedChunks += 1
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - lastReport >= 0.2, status.checkedChunks < status.totalChunks {
+                        progress?(status)
+                        lastReport = now
+                    }
                 }
                 // A failed attempt may leave a full-length sparse file. Its
                 // logical size does not mean its blocks have been allocated.
@@ -424,6 +459,7 @@ final class DepotDownloader {
             result.pending.append(pending)
             result.journals.append(journalURL)
         }
+        progress?(status)
         return result
     }
 

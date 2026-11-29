@@ -37,6 +37,14 @@ import Darwin
 import Glibc
 #endif
 
+struct MappingRecord {
+    var id = UUID()
+    var lastPath: String
+    var relativeRoot: String { DrivePaths.externalDirectory + "/" + id.uuidString }
+}
+struct MappingLinker {
+    LINK_METHOD
+}
 @main struct Checks {
     static func main() throws {
         let fm = FileManager.default
@@ -47,6 +55,19 @@ import Glibc
         let external = temporary.appendingPathComponent("External games 100% 游戏").resolvingSymlinksInPath()
         let other = temporary.appendingPathComponent("other").resolvingSymlinksInPath()
         for root in [drive, external, other] { try fm.createDirectory(at: root, withIntermediateDirectories: true) }
+        let linker = MappingLinker()
+        let activeMapping = MappingRecord(lastPath: external.path)
+        let newMapping = MappingRecord(lastPath: other.path)
+        try linker.link(activeMapping, root: external, drive: drive, allowRelink: false)
+        try linker.link(newMapping, root: other, drive: drive, allowRelink: false)
+        try linker.link(activeMapping, root: external, drive: drive, allowRelink: false)
+        precondition(try fm.destinationOfSymbolicLink(atPath: drive.appendingPathComponent(activeMapping.relativeRoot).path) == external.path)
+        precondition(try fm.destinationOfSymbolicLink(atPath: drive.appendingPathComponent(newMapping.relativeRoot).path) == other.path)
+        precondition((try? linker.link(activeMapping, root: other, drive: drive, allowRelink: false)) == nil)
+        precondition(try fm.destinationOfSymbolicLink(atPath: drive.appendingPathComponent(activeMapping.relativeRoot).path) == external.path)
+        try linker.link(activeMapping, root: other, drive: drive, allowRelink: true)
+        precondition(try fm.destinationOfSymbolicLink(atPath: drive.appendingPathComponent(activeMapping.relativeRoot).path) == other.path)
+        print("PASS: live mappings allow new and repeated folder additions, preserve existing targets, and require exclusive ownership for retargeting")
         typealias Capacity = StorageCapacity.Reading
         precondition(Capacity(filesystem: 4096, volume: 1024, important: 0).available == 4096)
         precondition(Capacity(filesystem: 4096, volume: 1024, important: 0, internalVolume: true).available == 4096)
@@ -248,7 +269,11 @@ func wineserver_is_running() -> Int32 { serverRunning }
     TYPES
     var records = [Record()]
     var statuses: [UUID: Status] = [:]
-    var checking = false, busy = false, pendingWriteCheck = false, pendingReportedCheck = false
+    var checking = false, busy = false, adding = false, pendingWriteCheck = false, pendingReportedCheck = false
+    var pendingAdditions: [URL] = [], additionsStarted = 0
+    func startNextAddition() {
+        pendingAdditions.removeFirst(); additionsStarted += 1; adding = true
+    }
     var generation: UInt64 = 0, appliedGeneration: UInt64 = 0
     var checkFeedback: CheckFeedback = .idle
     var canMutateRuntime = true, failSave = false
@@ -324,6 +349,13 @@ func wineserver_is_running() -> Int32 { serverRunning }
         controls.readOnly = true
         precondition(!controls.canChange && !controls.canChooseDownloadLibrary)
         print("PASS: mapping controls reflect actual checks and runtime/storage owners; the future download default remains independent")
+        let additive = Store()
+        SteamOwnedLibrary.shared.storageBusyReason = "Verifying an unfinished download."
+        additive.pendingAdditions = [URL(fileURLWithPath: "/new-folder")]
+        additive.drainPendingCheck()
+        precondition(additive.additionsStarted == 1 && additive.adding && !additive.busy)
+        SteamOwnedLibrary.shared.storageBusyReason = nil
+        print("PASS: pending folder additions run during download verification without taking the existing storage lock")
         let indicator = Store()
         indicator.records = []
         precondition(indicator.connectionIndicator == nil)
@@ -415,6 +447,9 @@ for marker in ['case .connected: return .green', 'case .partial: return .yellow'
 title = block((APP / 'Library.swift').read_text(encoding='utf-8'), 'struct LibraryTitleText: View')
 assert title.index('Image(systemName: jit') < title.index('ExternalStorageIndicator()')
 assert 'storage.checkConnectedFolders()' in ui_source
+assert 'Label("Add or reauthorize folder", systemImage: "folder.badge.plus") }\n                    .disabled' not in ui_source
+assert 'guard canChange' not in block(external_source, 'func add(_ url:')
+assert '!adding' not in block(external_source, 'func requireAvailable(')
 assert 'case .checking: ProgressView(' in ui_source
 assert 'Label("Check successful", systemImage: "checkmark.circle.fill").foregroundStyle(.green)' in ui_source
 assert 'case .failure(let message)' in ui_source
@@ -430,6 +465,8 @@ if not swift:
 else:
     # Evaluate throwing expressions before the non-throwing assertion closure.
     driver = DRIVER.replace('precondition(try ', 'check(try ')
+    link_method = block(external_source, 'private func link(').replace('private func', 'func').replace('_ record: Record', '_ record: MappingRecord')
+    driver = driver.replace('LINK_METHOD', link_method)
     driver = driver.replace('@main struct Checks {',
                             'func check(_ value: Bool) { precondition(value) }\n@main struct Checks {')
     with tempfile.TemporaryDirectory(prefix='ideck-storage-') as folder:

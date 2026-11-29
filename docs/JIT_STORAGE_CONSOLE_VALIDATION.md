@@ -5,6 +5,10 @@ Recovery checkpoint: annotated tag
 pushed to `origin` before editing. Existing untracked `output/` files were left
 separate from the checkpoint and commits. No release was created for the tag.
 
+Follow-up checkpoint: annotated tag
+`checkpoint/20261129-storage-add-verify-progress` at
+`ef93e572cb7fd42dcb58d88085450bd69c090b16`, pushed before the follow-up edits.
+
 ## JIT failure attribution
 
 A device connection timeout occurred during a mounted-DDI check. The classifier
@@ -25,8 +29,12 @@ Mapping changes were guarded by automatic recovery audits of unfinished download
 while the settings page showed only a generic instruction to stop games and
 downloads. It also failed to observe all owners of that guard directly. The
 settings page now observes runtime and Steam state, publishes folder-check state,
-and explains the specific owner. Automatic recovery can be paused; the storage
-lock remains held until cancelled workers finish and close their file handles.
+and explains the specific owner. Adding folders is always enabled. Additions
+retain picker authorization and queue behind ongoing disk probes; new mappings
+can be appended while existing mappings are in use. Reauthorizing an unchanged
+target also preserves its active security scope. Replacing an existing mapping's
+target still requires exclusive runtime ownership. Automatic recovery can be
+paused; removal and disconnect locks remain held until cancelled workers finish.
 Paused audits do not automatically restart in the same app session. Explicitly
 resuming a download still verifies and repairs its pinned location.
 
@@ -34,6 +42,13 @@ The default for future downloads can be chosen while current operations run;
 existing updates and unfinished downloads retain their locations. The existing
 limit is 16 non-overlapping mappings, shared across all external folders and
 applications. There was no one-mapping limit.
+
+Verification reports its actual checked bytes, total bytes, checked blocks, and
+total blocks. The recovery audit and the shared download preparation scan both
+publish progress, throttled to five updates per second plus start/completion.
+The game details, artwork overlay, and active background download progress use
+these values. Internal and external resumed installs share the preparation path.
+Late updates from a cancelled or replaced operation are rejected.
 
 ## Console cell width
 
@@ -54,6 +69,10 @@ application-name conditions.
 - JIT routing and storage source checks passed locally. macOS CI runs the
   production Swift classifier, storage controls, and cancellation regressions;
   this Windows host has no Swift compiler.
+- The first macOS run passed the JIT and external storage regressions, then
+  failed compiling the recovery test because two local variables were named
+  `audit`. The follow-up renames the task variable and tests real audit progress
+  through intact, damaged, and missing blocks.
 - The regressions cover shared behavior using controlled fonts, filesystem
   fixtures, and worker lifetimes. This host cannot retest the iPad's VPN, USB
   authorization, live SwiftUI interaction, or visual console rendering. Mixed

@@ -280,7 +280,13 @@ func checkSpacePreparation(apps: URL) throws {
     let plan = Downloader.DepotPlan(manifest: .init(files: [.init(filename: "sparse.bin", size: size, chunks: [chunk])]), hosts: [])
     typealias Capacity = StorageCapacity.Reading
     for attempt in 1...2 {
-        let prepared = try Downloader.prepare(plans: [plan], steamApps: apps, installURL: install, journalDir: journals)
+        var preparationReports: [SteamInstallRecovery.Progress] = []
+        let prepared = try Downloader.prepare(plans: [plan], steamApps: apps, installURL: install, journalDir: journals,
+                                              progress: { preparationReports.append($0) })
+        check(preparationReports.first?.checkedBytes == 0 && preparationReports.first?.totalBytes == size,
+              "resume preparation starts with the full uncompressed verification size")
+        check(preparationReports.last?.checkedBytes == size && preparationReports.last?.checkedChunks == 1,
+              "resume preparation reports checked bytes and blocks on completion")
         let needed = prepared.remainingUncompressed
         check(needed > size / 2 && prepared.pending[0].count == 1, "first try and retry both count sparse, unwritten blocks")
         try Downloader.checkSpace(needed, capacity: Capacity(filesystem: Int64(size), volume: nil, important: 0))
@@ -308,15 +314,15 @@ func checkSpacePreparation(apps: URL) throws {
         let pausing = Owner()
         var release: CheckedContinuation<Void, Never>?
         var closed = false
-        let audit = Task { @MainActor in
+        let auditTask = Task { @MainActor in
             await withCheckedContinuation { release = $0 }
             closed = true
         }
-        pausing.recoveryTasks[900] = audit
+        pausing.recoveryTasks[900] = auditTask
         pausing.downloads[900] = .init(state: .paused, isChecking: true)
         while release == nil { await Task.yield() }
         pausing.pauseRecoveryChecks()
-        check(audit.isCancelled && pausing.recoveryChecksPaused && pausing.hasRecoveryChecks && !closed,
+        check(auditTask.isCancelled && pausing.recoveryChecksPaused && pausing.hasRecoveryChecks && !closed,
               "pause requests cancellation but keeps storage locked while the audit owns handles")
         release?.resume()
         while pausing.hasRecoveryChecks { try await Task.sleep(nanoseconds: 1_000_000) }
@@ -372,8 +378,21 @@ func checkSpacePreparation(apps: URL) throws {
         try SteamInstallRecovery.save(snapshot, at: snapshotURL)
         try Data("abcBAD".utf8).write(to: file)
         let before = try Data(contentsOf: file)
-        let audit = try SteamInstallRecovery.audit(at: snapshotURL, library: snapshot.library, steamApps: apps, checkStorage: {}, hash: digest)
+        var verificationReports: [SteamInstallRecovery.Progress] = []
+        let audit = try SteamInstallRecovery.audit(at: snapshotURL, library: snapshot.library, steamApps: apps, checkStorage: {},
+            hash: { bytes in Thread.sleep(forTimeInterval: 0.21); return digest(bytes) },
+            progress: { verificationReports.append($0) })
         check(audit.verified == 1 && audit.damagedOrMissing == 2, "reconnect finds corrupt and truncated blocks")
+        check(verificationReports.first?.checkedBytes == 0 && verificationReports.first?.totalBytes == 9
+              && verificationReports.first?.totalChunks == 3, "verification starts with the real byte and block totals")
+        check(verificationReports.contains { $0.fraction > 0 && $0.fraction < 1 }, "a running verification reports intermediate progress")
+        check(verificationReports.last?.checkedBytes == 9 && verificationReports.last?.checkedChunks == 3
+              && verificationReports.last?.fraction == 1, "missing and damaged blocks also count toward completed verification")
+        for (old, new) in zip(verificationReports, verificationReports.dropFirst()) {
+            check(new.checkedBytes >= old.checkedBytes && new.checkedChunks >= old.checkedChunks,
+                  "verification progress is monotonic")
+        }
+        print("PASS: production verification reports initial, intermediate, and final byte/block progress without modifying data")
         check(try Data(contentsOf: file) == before, "audit preserves existing game data")
         try Data("0\n1\n2\n".utf8).write(to: journals.appendingPathComponent("depot_1_2.journal"))
         let prepared = try Downloader.prepare(plans: [plan], steamApps: apps, installURL: install, journalDir: journals)

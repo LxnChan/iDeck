@@ -43,6 +43,7 @@ import Darwin
     @Published private(set) var records: [Record] = []
     @Published private(set) var statuses: [UUID: Status] = [:]
     @Published private(set) var busy = false
+    @Published private(set) var adding = false
     @Published private(set) var checkFeedback: CheckFeedback = .idle
     @Published var error: String?
     private var readOnly = false
@@ -50,6 +51,7 @@ import Darwin
     @Published private(set) var checking = false
     private var pendingWriteCheck = false
     private var pendingReportedCheck = false
+    private var pendingAdditions: [URL] = []
     @Published private var accesses = 0
     private var generation: UInt64 = 0
     private var appliedGeneration: UInt64 = 0
@@ -61,10 +63,10 @@ import Darwin
     var canChooseDownloadLibrary: Bool { !readOnly }
     var changeBlockedReason: String? {
         if readOnly { return "Repair the original external storage settings before changing them." }
-        if busy || checking || accesses > 0 { return "Wait for the current folder check or storage change to finish." }
+        if busy || adding || checking || accesses > 0 { return "Wait for the current folder check or storage change to finish." }
         if LibraryModel.shared.current != nil || LibraryModel.shared.launching || LibraryModel.shared.startingJIT != nil ||
             wine_process_is_running() != 0 || wineserver_is_running() != 0 {
-            return "Stop the current game or desktop session before changing external folders."
+            return "Stop the current game or desktop session before disconnecting or replacing existing mappings. New folders can still be added."
         }
         return SteamOwnedLibrary.shared.storageBusyReason
     }
@@ -157,7 +159,8 @@ import Darwin
         // storage change is already in flight. Routine polls can be coalesced.
         pendingWriteCheck = pendingWriteCheck || write
         pendingReportedCheck = pendingReportedCheck || report
-        guard !checking, !busy else { return }
+        guard !checking, !busy, !adding else { return }
+        if !pendingAdditions.isEmpty { startNextAddition(); return }
         let write = pendingWriteCheck, report = pendingReportedCheck
         pendingWriteCheck = false; pendingReportedCheck = false
         guard !records.isEmpty else {
@@ -219,6 +222,8 @@ import Darwin
         }
     }
     private func drainPendingCheck() {
+        guard !checking, !busy, !adding else { return }
+        if !pendingAdditions.isEmpty { startNextAddition(); return }
         if pendingWriteCheck || pendingReportedCheck { refresh() }
     }
     private func invalidateCheckSuccess() {
@@ -267,23 +272,48 @@ import Darwin
         _ = try DrivePaths.shared.resolve(relative, drive: drive, mustExist: false)
     }
     func add(_ url: URL) {
-        guard canChange else { error = changeBlockedReason; return }
-        busy = true
+        guard !readOnly else { error = "Repair the original external storage settings before changing them."; return }
+        // Retain picker authorization while other queued disk work finishes.
+        guard url.startAccessingSecurityScopedResource() else { error = "Access to the selected folder was denied."; return }
+        pendingAdditions.append(url)
+        drainPendingCheck()
+    }
+    private func startNextAddition() {
+        guard !busy, !adding, !checking, !pendingAdditions.isEmpty else { return }
+        let url = pendingAdditions.removeFirst()
+        // New links can be appended while existing mappings are in use. Replacing
+        // an existing target still requires exclusive ownership of the runtime.
+        let allowRelink = canChange
+        adding = true
+        busy = allowRelink
         invalidateCheckSuccess()
         let snapshot = records, drive = LibraryModel.drive
         queue.async { [engine] in
-            let result = Result { try engine.add(url, records: snapshot, drive: drive) }
+            let result = Result {
+                let record = try engine.add(url, records: snapshot, drive: drive, allowRelink: allowRelink)
+                return engine.check([record], drive: drive, write: true, allowRelink: false)[0]
+            }
             DispatchQueue.main.async { [self] in
+                url.stopAccessingSecurityScopedResource()
                 busy = false
+                adding = false
                 defer { drainPendingCheck() }
                 switch result {
-                case .success(let record):
+                case .success(let row):
+                    var record = row.record
+                    if let previous = records.first(where: { $0.id == record.id }) { record.games = previous.games }
                     var next = records.filter { $0.id != record.id }; next.append(record)
-                    if save(next) { statuses[record.id] = Status(); publishPaths(); refresh(write: true) }
-                    else {
+                    if save(next) {
+                        generation += 1; appliedGeneration = generation
+                        statuses[record.id] = row.status
+                        publishPaths()
+                        SteamOwnedLibrary.shared.externalStorageChanged()
+                        SteamGamesModel.shared.refresh()
+                        refresh(write: true)
+                    } else if !snapshot.contains(where: { $0.id == record.id }) {
                         statuses[record.id] = Status(message: "Settings could not be saved. Reconnect this folder.")
                         publishPaths()
-                        queue.async { [engine] in engine.disconnect(record, drive: drive) }
+                        queue.async { [engine, record] in engine.disconnect(record, drive: drive) }
                     }
                 case .failure(let failure): error = failure.localizedDescription
                 }
@@ -342,7 +372,7 @@ import Darwin
         private var failures: [UUID: String] = [:]
         private var watchers: [UUID: DispatchSourceFileSystemObject] = [:]
         private let events = DispatchQueue(label: "com.ideck.external-storage.events", qos: .utility)
-        func add(_ source: URL, records: [Record], drive: URL) throws -> Record {
+        func add(_ source: URL, records: [Record], drive: URL, allowRelink: Bool) throws -> Record {
             guard source.startAccessingSecurityScopedResource() else { throw DrivePaths.Failure(message: "Access to the selected folder was denied.") }
             var retained = false
             defer { if !retained { source.stopAccessingSecurityScopedResource() } }
@@ -366,16 +396,23 @@ import Darwin
                     guard records.count < 16 || records.contains(where: { $0.id == id }) else {
                         throw DrivePaths.Failure(message: "At most 16 external folders can be registered.")
                     }
+                    let previous = records.first(where: { $0.id == id })
+                    if !allowRelink, let previous, previous.lastPath != root.path {
+                        throw DrivePaths.Failure(message: "Stop the task using this mapping before changing its folder location. New folders can be added at any time.")
+                    }
                     let bookmark = try source.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
                     let record = Record(id: id, name: source.lastPathComponent, bookmark: bookmark, lastPath: root.path, enabled: true,
                                         games: records.first(where: { $0.id == id })?.games ?? [])
-                    try self.link(record, root: root, drive: drive)
+                    var existingLink = record
+                    existingLink.lastPath = previous?.lastPath ?? record.lastPath
+                    try self.link(existingLink, root: root, drive: drive, allowRelink: allowRelink)
                     return record
                 }
             }
             if let coordinationError { throw coordinationError }
             guard let result else { throw DrivePaths.Failure(message: "The selected folder could not be coordinated.") }
             let record = try result.get()
+            if !allowRelink, scopes[record.id] != nil { return record }
             scopes[record.id]?.stopAccessingSecurityScopedResource()
             scopes[record.id] = source
             retained = true
@@ -432,7 +469,7 @@ import Darwin
                 }
             }
         }
-        private func link(_ record: Record, root: URL, drive: URL) throws {
+        private func link(_ record: Record, root: URL, drive: URL, allowRelink: Bool = true) throws {
             let fm = FileManager.default
             let parent = drive.appendingPathComponent(DrivePaths.externalDirectory, isDirectory: true)
             try fm.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -440,6 +477,9 @@ import Darwin
             let path = parent.appendingPathComponent(record.id.uuidString).path
             if let target = try? fm.destinationOfSymbolicLink(atPath: path) {
                 if target == root.path { return }
+                guard allowRelink else {
+                    throw DrivePaths.Failure(message: "This folder is already mapped at another location. Stop the task using that mapping before reauthorizing it. New folders can be added at any time.")
+                }
                 guard target == record.lastPath else { throw DrivePaths.Failure(message: "The mapping was changed outside iDeck. Restore it before reconnecting.") }
                 try fm.removeItem(atPath: path) // remove this link only, never its target
             }

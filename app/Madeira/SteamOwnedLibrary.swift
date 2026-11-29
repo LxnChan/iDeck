@@ -200,6 +200,8 @@ final class SteamOwnedLibrary: ObservableObject {
         var progress = SteamDownloadProgress()
         var recovery: String?
         var isChecking = false
+        var verification: SteamInstallRecovery.Progress?
+        var verificationID: UUID?
     }
     @Published private(set) var downloads: [Int: Download] = [:]
     private var queue: [Int] = []
@@ -236,10 +238,10 @@ final class SteamOwnedLibrary: ObservableObject {
     } }
     var hasRecoveryChecks: Bool { !recoveryTasks.isEmpty }
     var storageBusyReason: String? {
-        if hasRecoveryChecks { return "Unfinished downloads on the reconnected drive are being checked. Wait for the checks or pause them below to manage folders." }
-        if active != nil || hasActiveDownload { return "Pause active and queued downloads before changing external folders." }
-        if storageOperations > 0 { return "Wait for the current install or file operation to finish before changing external folders." }
-        return storageBusy ? "Wait for Steam Cloud save sync to finish before changing external folders." : nil
+        if hasRecoveryChecks { return "Unfinished downloads are being verified. Wait or pause verification before disconnecting or removing mappings. New folders can still be added." }
+        if active != nil || hasActiveDownload { return "Pause active and queued downloads before disconnecting or removing mappings. New folders can still be added." }
+        if storageOperations > 0 { return "Wait for the current file operation before disconnecting or removing mappings. New folders can still be added." }
+        return storageBusy ? "Wait for Steam Cloud save sync before disconnecting or removing mappings. New folders can still be added." : nil
     }
     /// Keep storage locked until cancellation has closed the audit's file handles.
     func pauseRecoveryChecks() {
@@ -252,6 +254,8 @@ final class SteamOwnedLibrary: ObservableObject {
                 await task.value
                 recoveryTasks[id] = nil
                 downloads[id]?.isChecking = false
+                downloads[id]?.verification = nil
+                downloads[id]?.verificationID = nil
                 downloads[id]?.recovery = "Download check paused. Resume to verify existing files and continue the download."
             }
             ExternalStorage.shared.refresh()
@@ -318,6 +322,9 @@ final class SteamOwnedLibrary: ObservableObject {
         var item = downloads[appID] ?? Download(state: .paused)
         item.state = .paused; item.recovery = "Checking reconnected download…"
         item.isChecking = true
+        item.verification = nil
+        let verificationID = UUID()
+        item.verificationID = verificationID
         downloads[appID] = item
         let drive = Self.drive, snapshot = Self.recoveryURL(appID)
         recoveryTasks[appID] = Task { @MainActor in
@@ -328,7 +335,14 @@ final class SteamOwnedLibrary: ObservableObject {
                 let worker = Task.detached(priority: .utility) {
                     try SteamInstallRecovery.audit(at: snapshot, library: library, steamApps: apps,
                         checkStorage: { _ = try DrivePaths.shared.resolve(library, drive: drive, mustExist: false) },
-                        hash: { Data(Insecure.SHA1.hash(data: $0)) })
+                        hash: { Data(Insecure.SHA1.hash(data: $0)) },
+                        progress: { [weak self] progress in
+                            Task { @MainActor in
+                                guard let self, self.downloads[appID]?.isChecking == true,
+                                      self.downloads[appID]?.verificationID == verificationID else { return }
+                                self.downloads[appID]?.verification = progress
+                            }
+                        })
                 }
                 let audit = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 try Task.checkCancellation()
@@ -342,6 +356,8 @@ final class SteamOwnedLibrary: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             downloads[appID]?.isChecking = false
+            downloads[appID]?.verification = nil
+            downloads[appID]?.verificationID = nil
             recoveryTasks[appID] = nil
             ExternalStorage.shared.refresh()
             externalStorageChanged()
