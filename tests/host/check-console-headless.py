@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A console's conhost.exe starts without a window; no Wine runs.
+"""Desktop consoles keep their windows; other sessions hide them. No Wine runs.
 
 kernelbase starts conhost.exe with a window unless the program asked for none
 (CREATE_NO_WINDOW appends --headless). In a Dock session that window is
@@ -10,6 +10,8 @@ build/ntdll-unix/process_ios.c and checks:
   - a pseudo-console's conhost (already --headless) and --unix stay as they are;
   - conhost.exe without --server, look-alike images and look-alike switches stay;
   - env.MADEIRA_CONSOLE_WINDOW=1 keeps the window; a too small buffer changes nothing;
+  - Desktop keeps console windows by default, including non-CMD console tools;
+  - Dock/Steam still hide consoles, and explicit 0/1 overrides the session default;
 and textually that NtCreateUserProcess applies it after the ARM64EC refusal and
 before the child's startup info is built from the command line.
 Needs python3 and a C compiler (AddressSanitizer/UBSan when available).
@@ -29,9 +31,11 @@ def function(text, signature):
 
 
 create = function(source, 'NTSTATUS WINAPI NtCreateUserProcess(')
-call = 'o = console_headless_cmdline( window, params->ImagePathName.Buffer,'
+call = 'o = console_headless_cmdline( window, desktop, steam_session,'
 assert call in create
 assert 'const char *window = getenv( "MADEIRA_CONSOLE_WINDOW" );' in create
+assert 'const char *desktop = getenv( "MADEIRA_DESKTOP" );' in create
+assert 'const char *steam_session = getenv( "MADEIRA_STEAM_CLIENT_SESSION" );' in create
 site = create[create.index(call):][:1200]
 assert 'if (o < 0) free( nbuf );' in site
 assert 'params->CommandLine.Buffer = nbuf;' in site and 'params->CommandLine.Length = o * sizeof(WCHAR);' in site
@@ -57,11 +61,16 @@ static int w( int slot, const char *s )
     in[slot][i] = 0;
     return i;
 }
-static int run( const char *env, const char *image, const char *cl, int cap )
+static int session_run( const char *env, const char *desktop, const char *steam_session,
+                        const char *image, const char *cl, int cap )
 {
     int il = w( 0, image ), cll = w( 1, cl );
     memset( out, 0xff, sizeof(out) );
-    return console_headless_cmdline( env, in[0], il, in[1], cll, out, cap );
+    return console_headless_cmdline( env, desktop, steam_session, in[0], il, in[1], cll, out, cap );
+}
+static int run( const char *env, const char *image, const char *cl, int cap )
+{
+    return session_run( env, NULL, NULL, image, cl, cap );
 }
 static int is( int len, const char *want )
 {
@@ -82,6 +91,26 @@ int main( void )
     n = run( "0", "\\??\\C:\\Windows\\System32\\CONHOST.EXE", "conhost.exe --server 0x108", 200 );
     if (!is( n, "conhost.exe --server 0x108 --headless" )) FAIL( "upper-case image / MADEIRA_CONSOLE_WINDOW=0 kept the window" );
     if (run( "1", ch, alloc, 200 ) != -1) FAIL( "MADEIRA_CONSOLE_WINDOW=1 hid the window" );
+    if (session_run( NULL, "1", NULL, ch, alloc, 200 ) != -1 ||
+        session_run( "", "1", "0", ch, alloc, 200 ) != -1)
+        FAIL( "Desktop console window hidden" );
+    /* conhost's request is shared by CMD and any other AllocConsole caller. */
+    if (session_run( NULL, "1", NULL, ch, "conhost.exe --server 0x108", 200 ) != -1)
+        FAIL( "another Desktop console window hidden" );
+    if (!is( session_run( "0", "1", NULL, ch, alloc, 200 ),
+             "\"C:\\windows\\system32\\conhost.exe\" --server 0x34 --headless" ))
+        FAIL( "Desktop ignored explicit hidden console override" );
+    if (!is( session_run( NULL, "1", "1", ch, alloc, 200 ),
+             "\"C:\\windows\\system32\\conhost.exe\" --server 0x34 --headless" ))
+        FAIL( "Dock/Steam console window became visible" );
+    if (session_run( "1", "1", "1", ch, alloc, 200 ) != -1)
+        FAIL( "Dock/Steam ignored explicit visible console override" );
+    if (!is( session_run( NULL, "0", NULL, ch, alloc, 200 ),
+             "\"C:\\windows\\system32\\conhost.exe\" --server 0x34 --headless" ))
+        FAIL( "disabled Desktop mode kept the window" );
+    if (session_run( NULL, "1", NULL, ch, "conhost.exe --headless --server 0x14", 200 ) != -1 ||
+        session_run( "1", "1", NULL, ch, "conhost.exe --unix --server 0x8", 200 ) != -1)
+        FAIL( "Desktop changed an explicitly headless or Unix console" );
     if (run( NULL, ch, "\"C:\\windows\\system32\\conhost.exe\" --headless --width 80 --height 25 --signal 0x10 --server 0x14", 200 ) != -1)
         FAIL( "pseudo-console conhost changed" );
     if (run( NULL, ch, "conhost.exe --unix --width 80 --height 25 --server 0x8", 200 ) != -1) FAIL( "--unix conhost changed" );
@@ -102,7 +131,7 @@ with tempfile.TemporaryDirectory(prefix='madeira-console-headless-') as director
     folder = Path(directory)
     src = folder / 'check.c'
     src.write_text(code)
-    exe = folder / 'check'
+    exe = folder / ('check.exe' if os.name == 'nt' else 'check')
     cc = os.environ.get('CC', 'cc')
     flags = [cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-g', str(src), '-o', str(exe)]
     sanitize = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
@@ -111,5 +140,6 @@ with tempfile.TemporaryDirectory(prefix='madeira-console-headless-') as director
         assert r.returncode == 0, r.stderr
     r = subprocess.run([str(exe)], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
-print('PASS: a console\'s conhost.exe starts --headless (no window) unless MADEIRA_CONSOLE_WINDOW=1; '
+print('PASS: Desktop console windows remain visible; Dock/Steam and direct sessions hide them by default; '
+      'MADEIRA_CONSOLE_WINDOW overrides the default; '
       'pseudo-consoles, --unix and look-alikes are left alone')

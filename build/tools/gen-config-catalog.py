@@ -72,7 +72,15 @@ OVERLAY = {
                         "restored first. Unsupported by the historical RT223 diagnostic runtime."},
     "env.MADEIRA_STEAM_CLIENT_SESSION": {"category": "Steam & Dock", "title": "Internal Steam/Dock session marker",
                 "note": "Internal launch marker set and cleared by iDeck. Do not set it in madeira.cfg; it scopes "
-                        "the crashhandler64.dll policy away from ordinary Desktop sessions."},
+                        "the crashhandler64.dll and hidden-console defaults away from ordinary Desktop sessions."},
+    "env.MADEIRA_DESKTOP": {"category": "Windows, display & input", "title": "Internal desktop session marker",
+                "note": "Set by iDeck for virtual desktop launches. Ordinary Desktop sessions keep console windows "
+                        "visible by default; Steam/Dock sessions use their own console default."},
+    "env.MADEIRA_CONSOLE_WINDOW": {"category": "Wine core (ntdll)", "title": "Console windows",
+                "kind": "choice", "default": "", "choices": [("", "Session default"), ("1", "Show"), ("0", "Hide")],
+                "note": "Default: show console windows in Desktop; hide them in Steam/Dock and direct sessions. "
+                        "Show and Hide override the session default. Programs requesting a headless console stay "
+                        "headless. Restart iDeck after changes."},
     "env.MADEIRA_PIN_GRAPHICS_DLLS": {"category": "Memory & JIT pool", "title": "Keep graphics DLLs loaded",
                 "kind": "bool", "default": "0",
                 "note": "Default off. On a D3D12 device/probe call, pins already loaded D3D12, DXGI and Wine Metal "

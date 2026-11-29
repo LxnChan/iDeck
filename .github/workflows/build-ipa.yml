@@ -104,6 +104,7 @@ jobs:
           python3 -B tests/host/check-library-sections.py
           python3 -B tests/host/check-ideck.py
           python3 -B tests/host/check-config-catalog.py
+          python3 -B tests/host/check-console-headless.py
           python3 -B tests/host/check-steam-crashhandler-settings.py
           python3 -B tests/host/check-steam-offline-launch.py
           python3 -B tests/host/check-steam-cloud-launch.py --require-swift

@@ -17,6 +17,21 @@ The code is `app/Madeira/Library.swift` and `app/Madeira/GuestDisplay.swift`
 library HUD inside `TouchControlsOverlay`, and `MetalBackedView`'s layout and
 touch mapping).
 
+## Desktop console windows
+
+Ordinary Desktop sessions show console windows by default, so CMD and other
+interactive console tools can be used. The shared process launcher preserves
+Wine's normal console creation rather than adding `--headless` to every new
+console host. Steam/Dock and direct sessions still hide console windows by
+default. Programs explicitly requesting a headless console, including
+pseudo-consoles and `CREATE_NO_WINDOW`, retain that behavior.
+
+**Settings > All settings > Console windows** overrides the session default:
+**Show** sets `env.MADEIRA_CONSOLE_WINDOW = 1`, **Hide** sets it to `0`, and
+**Session default** removes the override. Restart iDeck after changing it.
+The existing ARM64EC console-host restriction remains in effect; this change
+does not enable console hosts in sessions where the runtime refuses them.
+
 ## Desktop wallpaper
 
 Open **Settings > Desktop > Wallpaper**, then choose **Choose Image from Files**.

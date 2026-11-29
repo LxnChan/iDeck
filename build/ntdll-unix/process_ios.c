@@ -1316,16 +1316,23 @@ static int ios_ratatan_fullscreen_args( const char *session, const WCHAR *image,
  * (--server) without --headless or --unix gets --headless: the console works
  * as before (WriteConsole, modes, Ctrl handlers), only GetConsoleWindow() is
  * NULL, as with CREATE_NO_WINDOW. Pseudo-consoles already start headless.
- * env.MADEIRA_CONSOLE_WINDOW=1 keeps the window. Writes the new command line
+ * Ordinary Desktop sessions keep console windows so interactive shells and
+ * other console tools remain usable. Dock/Steam sessions still hide them by
+ * default. An explicit env.MADEIRA_CONSOLE_WINDOW=0 or 1 overrides that
+ * default; existing --headless and --unix requests are never changed.
+ * Writes the new command line
  * to `out` (`cap` WCHARs with the NUL) and returns its length, or -1 when it
  * stays as it is. */
-static int console_headless_cmdline( const char *env, const WCHAR *image, int image_len,
+static int console_headless_cmdline( const char *env, const char *desktop, const char *steam_session,
+                                     const WCHAR *image, int image_len,
                                      const WCHAR *cl, int cl_len, WCHAR *out, int cap )
 {
     static const char headless[] = " --headless";
     int n = (int)sizeof(headless) - 1, k;
 
     if ((env && env[0] == '1') || !ios_image_name_is( image, image_len, "conhost.exe" )) return -1;
+    if (!(env && env[0] == '0') && desktop && desktop[0] == '1' &&
+        !(steam_session && steam_session[0] == '1')) return -1;
     if (sc_switch_end( cl, cl_len, "--server" ) < 0 || sc_switch_end( cl, cl_len, "--headless" ) >= 0 ||
         sc_switch_end( cl, cl_len, "--unix" ) >= 0 || cl_len + n + 1 > cap) return -1;
     memcpy( out, cl, cl_len * sizeof(WCHAR) );
@@ -2118,15 +2125,18 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     }
 
 
-    /* madeira-bcd: a console's conhost.exe starts without a window (see
-     * console_headless_cmdline); env.MADEIRA_CONSOLE_WINDOW=1 keeps it. */
+    /* Apply the session's console visibility default (see console_headless_cmdline).
+     * Explicit console settings and the caller's headless request take precedence. */
     {
         int cl_len = params->CommandLine.Length / sizeof(WCHAR), o = -1;
         WCHAR *nbuf = malloc( (cl_len + 16) * sizeof(WCHAR) );   /* kept when used: leaks once per console, as above */
-        const char *window = getenv( "MADEIRA_CONSOLE_WINDOW" );   /* 1: consoles keep their conhost window (default: none, as with CREATE_NO_WINDOW) */
+        const char *window = getenv( "MADEIRA_CONSOLE_WINDOW" );   /* 1: keep console windows; 0: hide them. Default: visible in Desktop, hidden in Dock/Steam and direct sessions. */
+        const char *desktop = getenv( "MADEIRA_DESKTOP" );
+        const char *steam_session = getenv( "MADEIRA_STEAM_CLIENT_SESSION" );
 
         if (nbuf)
-            o = console_headless_cmdline( window, params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR),
+            o = console_headless_cmdline( window, desktop, steam_session,
+                                          params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR),
                                           params->CommandLine.Buffer, cl_len, nbuf, cl_len + 16 );
         if (o < 0) free( nbuf );
         else
