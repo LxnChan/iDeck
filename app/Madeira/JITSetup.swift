@@ -158,6 +158,7 @@ final class JITCoordinator: ObservableObject {
             if has(["connectionreset", "connection reset", "device refused connection"]) {
                 self = .pairing
             } else if has(["connectionrefused", "connection refused", "timedout", "timed out",
+                           "operation timeout", "connect: timeout", "connection timeout",
                            "networkunreachable", "network unreachable", "hostunreachable", "host unreachable", "no route"]) {
                 self = .vpn
             } else {
@@ -189,6 +190,9 @@ final class JITCoordinator: ObservableObject {
                 .replacingOccurrences(of: "The device is not ready for JIT: ", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let text = message.lowercased()
+            // A preparation stage identifies the operation, not the cause of its failure.
+            // Device transport errors can occur while checking, mounting, or verifying DDI.
+            if stage != .ddiDownload, ConnectionProblem(helperMessage: message) != nil { return nil }
             func detail(after prefix: String) -> String {
                 guard let range = message.range(of: prefix, options: .caseInsensitive) else { return message }
                 return String(message[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
@@ -206,7 +210,7 @@ final class JITCoordinator: ObservableObject {
                 self = .verification(message)
             } else if stage == .ddiMount {
                 self = .mount(message)
-            } else if stage == .ddiCheck || stage == .ddiVerification {
+            } else if stage == .ddiVerification {
                 self = .verification(message)
             } else {
                 return nil
@@ -223,7 +227,7 @@ final class JITCoordinator: ObservableObject {
             case .mount(let detail):
                 return "The Developer Disk Image could not be installed on this device (\(detail)). Redownload the DDI, then try again."
             case .verification(let detail):
-                return "The device's Developer Disk Image readiness check failed (\(detail)). Redownload the DDI, then check setup again. If the service is still unavailable, the device's developer services need further diagnosis."
+                return "The device's Developer Disk Image readiness check failed (\(detail)). Check the device's developer services and retry setup. Redownload the DDI if its files are missing or invalid."
             }
         }
     }
@@ -563,12 +567,17 @@ final class JITCoordinator: ObservableObject {
     /// (the helper's own message is already in the log).
     private func helperFailure(_ response: MadeiraJITRequest.Response) -> String {
         let message = response.message
-        serviceProblem = response.failureStage == .debugServices && message.contains("ServiceNotFound")
+        serviceProblem = response.failureStage != .ddiDownload && message.contains("ServiceNotFound")
         if response.failureStage != .ddiDownload, let problem = ConnectionProblem(helperMessage: message) {
             connectionProblem = problem
             ddiProblem = nil
             serviceProblem = false
             return problem.message
+        }
+        if serviceProblem {
+            connectionProblem = nil
+            ddiProblem = nil
+            return "A required device developer service is unavailable (\(message)). Check the local debug connection, Developer Mode, and the device's developer services, then retry JIT setup."
         }
         if let problem = DDIProblem(helperMessage: message, stage: response.failureStage) {
             ddiProblem = problem
@@ -576,10 +585,6 @@ final class JITCoordinator: ObservableObject {
             return problem.message
         }
         ddiProblem = nil
-        if serviceProblem {
-            connectionProblem = nil
-            return "The DDI preparation completed, but a required JIT debugging service is unavailable (\(message)). Open JIT setup and check the device's developer services."
-        }
         connectionProblem = ConnectionProblem(helperMessage: message) ?? (loopbackAnswered == false ? .vpn : nil)
         return connectionProblem?.message ?? message
     }

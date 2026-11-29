@@ -31,6 +31,7 @@
 set -eu
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 python3 "$R/build/wine-pe/apply-shell-patches.py"
+python3 "$R/build/wine-pe/apply-console-patches.py"
 TC="${LLVM_MINGW:-$R/toolchains/llvm-mingw-20260421-ucrt-macos-universal}/bin"
 export PATH="$TC:$PATH"
 if command -v brew >/dev/null 2>&1; then

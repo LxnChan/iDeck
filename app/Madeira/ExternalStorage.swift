@@ -47,19 +47,26 @@ import Darwin
     @Published var error: String?
     private var readOnly = false
     private var timer: Timer?
-    private var checking = false
+    @Published private(set) var checking = false
     private var pendingWriteCheck = false
     private var pendingReportedCheck = false
-    private var accesses = 0
+    @Published private var accesses = 0
     private var generation: UInt64 = 0
     private var appliedGeneration: UInt64 = 0
     private let queue = DispatchQueue(label: "com.ideck.external-storage", qos: .utility)
     private let engine = Engine()
     private var observers: [NSObjectProtocol] = []
     private var file: URL { LibraryModel.documents.appendingPathComponent("ideck-external-storage.json") }
-    var canChange: Bool {
-        !busy && !checking && accesses == 0 && LibraryModel.shared.current == nil && !LibraryModel.shared.launching && LibraryModel.shared.startingJIT == nil &&
-        wine_process_is_running() == 0 && wineserver_is_running() == 0 && !SteamOwnedLibrary.shared.storageBusy
+    var canChange: Bool { changeBlockedReason == nil }
+    var canChooseDownloadLibrary: Bool { !readOnly }
+    var changeBlockedReason: String? {
+        if readOnly { return "Repair the original external storage settings before changing them." }
+        if busy || checking || accesses > 0 { return "Wait for the current folder check or storage change to finish." }
+        if LibraryModel.shared.current != nil || LibraryModel.shared.launching || LibraryModel.shared.startingJIT != nil ||
+            wine_process_is_running() != 0 || wineserver_is_running() != 0 {
+            return "Stop the current game or desktop session before changing external folders."
+        }
+        return SteamOwnedLibrary.shared.storageBusyReason
     }
     var offlineGames: [DockGame] {
         records.filter { statuses[$0.id]?.ready != true }.flatMap(\.games)
@@ -260,7 +267,7 @@ import Darwin
         _ = try DrivePaths.shared.resolve(relative, drive: drive, mustExist: false)
     }
     func add(_ url: URL) {
-        guard canChange, !readOnly else { error = "Stop games, downloads, and save sync before changing external storage."; return }
+        guard canChange else { error = changeBlockedReason; return }
         busy = true
         invalidateCheckSuccess()
         let snapshot = records, drive = LibraryModel.drive
@@ -291,7 +298,7 @@ import Darwin
     }
     func disconnect(_ id: UUID, remove: Bool = false) {
         guard canChange, let record = records.first(where: { $0.id == id }) else {
-            error = "Stop games, downloads, and save sync before disconnecting storage."; return
+            error = changeBlockedReason ?? "The external folder mapping was not found."; return
         }
         var next = records
         if remove { next.removeAll { $0.id == id } } else if let index = next.firstIndex(where: { $0.id == id }) { next[index].enabled = false }

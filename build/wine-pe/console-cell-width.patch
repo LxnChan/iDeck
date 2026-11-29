@@ -1,0 +1,78 @@
+Subject: [PATCH] conhost: keep narrow cell widths for DBCS output code pages
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+Use the font's average character width for the console grid and its font
+settings preview. A font's maximum width includes wide CJK glyphs; using it
+for every cell spreads ASCII text across double-width cells. This applies
+to every console client and preserves the selected output code page.
+
+diff --git a/programs/conhost/window.c b/programs/conhost/window.c
+--- a/programs/conhost/window.c
++++ b/programs/conhost/window.c
+@@ -697,12 +697,11 @@
+ }
+ 
+ /* get the relevant information from the font described in lf and store them in config */
+-static HFONT select_font_config( struct console_config *config, unsigned int cp, HWND hwnd,
++static HFONT select_font_config( struct console_config *config, HWND hwnd,
+                                  const LOGFONTW *lf )
+ {
+     HFONT font, old_font;
+     TEXTMETRICW tm;
+-    CPINFO cpinfo;
+     HDC dc;
+ 
+     if (!(dc = GetDC( hwnd ))) return NULL;
+@@ -717,14 +716,11 @@
+     SelectObject( dc, old_font );
+     ReleaseDC( hwnd, dc );
+ 
++    /* A cell is one narrow character, including with a DBCS output code page. */
+     config->cell_width  = tm.tmAveCharWidth;
+     config->cell_height = tm.tmHeight + tm.tmExternalLeading;
+     config->font_weight = tm.tmWeight;
+     lstrcpyW( config->face_name, lf->lfFaceName );
+-
+-    /* FIXME: use maximum width for DBCS codepages since some chars take two cells */
+-    if (GetCPInfo( cp, &cpinfo ) && cpinfo.MaxCharSize == 2)
+-        config->cell_width  = tm.tmMaxCharWidth;
+ 
+     return font;
+ }
+@@ -756,7 +752,6 @@
+     HFONT font, old_font;
+     TEXTMETRICW tm;
+     WCHAR face_name[LF_FACESIZE];
+-    CPINFO cpinfo;
+     HDC dc;
+ 
+     TRACE( "%s\n", debugstr_logfont( logfont, 0 ));
+@@ -785,6 +780,7 @@
+     SelectObject( dc, old_font );
+     ReleaseDC( console->win, dc );
+ 
++    /* CJK glyph width must not enlarge the cells used by ASCII text. */
+     font_info->width  = tm.tmAveCharWidth;
+     font_info->height = tm.tmHeight + tm.tmExternalLeading;
+     font_info->pitch_family = tm.tmPitchAndFamily;
+@@ -793,10 +789,6 @@
+     free( font_info->face_name );
+     font_info->face_name = malloc( font_info->face_len * sizeof(WCHAR) );
+     memcpy( font_info->face_name, face_name, font_info->face_len * sizeof(WCHAR) );
+-
+-    /* FIXME: use maximum width for DBCS codepages since some chars take two cells */
+-    if (GetCPInfo( console->output_cp, &cpinfo ) && cpinfo.MaxCharSize == 2)
+-        font_info->width  = tm.tmMaxCharWidth;
+ 
+     if (console->window->font) DeleteObject( console->window->font );
+     console->window->font = font;
+@@ -1526,7 +1518,7 @@
+     font_height = _wtoi( height_buf );
+ 
+     fill_logfont( &lf, face_name, len * sizeof(WCHAR), font_height, FW_NORMAL );
+-    font = select_font_config( &di->config, di->console->output_cp, di->console->win, &lf );
++    font = select_font_config( &di->config, di->console->win, &lf );
+     if (!font) return FALSE;
+ 
+     if (di->config.cell_height != font_height)

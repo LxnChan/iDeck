@@ -19,9 +19,13 @@ if not swift:
     raise SystemExit(0)
 
 setup = (root / "app/Madeira/JITSetup.swift").read_text(encoding="utf-8")
-start = setup.index("    enum DDIProblem: Equatable {")
+start = setup.index("    enum ConnectionProblem: Equatable {")
 end = setup.index("    @Published var method:", start)
 problem = setup[start:end]
+failure_start = setup.index("    private func helperFailure(")
+failure_end = setup.index("\n    func resetDDI()", failure_start)
+problem += "\nstruct FailureClassifier {\nvar serviceProblem = false\nvar connectionProblem: ConnectionProblem?\nvar ddiProblem: DDIProblem?\nvar loopbackAnswered: Bool?\n"
+problem += setup[failure_start:failure_end].replace("private func helperFailure", "mutating func helperFailure") + "\n}\n"
 
 checks = r'''
 import Foundation
@@ -142,8 +146,33 @@ actor Fixture {
         try check(DDIProblem(helperMessage: "ServiceNotFound (idevice code 21/0).", stage: .debugServices) == nil,
                   "a missing debugger service is not labeled a DDI download failure")
         let service = DDIProblem(helperMessage: "ServiceNotFound (idevice code 21/0).", stage: .ddiCheck)
-        try check(service?.message.contains("readiness check failed") == true,
-                  "a DDI service lookup failure retains its preparation stage")
+        try check(service == nil, "a DDI check stage alone does not establish a DDI defect")
+        let deviceTimeout = #"InternalError("connect: Operation Timeout") (idevice code 16/0)."#
+        for stage in [MadeiraJITRequest.FailureStage.deviceConnection, .ddiCheck, .ddiMount, .ddiVerification, .debugServices] {
+            var classifier = FailureClassifier(loopbackAnswered: false)
+            let explanation = classifier.helperFailure(.init(success: false, message: deviceTimeout,
+                                                               txmPresent: nil, failureStage: stage))
+            try check(classifier.connectionProblem == .vpn && classifier.ddiProblem == nil
+                      && explanation.contains("local debug connection") && !explanation.contains("Redownload"),
+                      "device connection timeout has connection guidance at stage \(stage)")
+            try check(DDIProblem(helperMessage: deviceTimeout, stage: stage) == nil,
+                      "transport timeout is not a DDI defect at stage \(stage)")
+        }
+        for stage in [MadeiraJITRequest.FailureStage.ddiCheck, .ddiMount, .ddiVerification, .debugServices] {
+            var classifier = FailureClassifier()
+            let explanation = classifier.helperFailure(.init(success: false, message: "ServiceNotFound (idevice code 21/0).",
+                                                               txmPresent: nil, failureStage: stage))
+            try check(classifier.serviceProblem && classifier.ddiProblem == nil
+                      && explanation.contains("developer service is unavailable") && !explanation.contains("Redownload"),
+                      "missing device services keep service guidance at stage \(stage)")
+        }
+        var downloadClassifier = FailureClassifier(loopbackAnswered: false)
+        _ = downloadClassifier.helperFailure(.init(success: false, message: "The request timed out.",
+                                                    txmPresent: nil, failureStage: .ddiDownload))
+        try check(downloadClassifier.ddiProblem != nil && downloadClassifier.connectionProblem == nil,
+                  "an internet download timeout retains DDI download guidance")
+        try check(DDIProblem(helperMessage: "Developer Disk Image files missing") != nil,
+                  "explicit missing DDI files still offer cache recovery")
         let oldResponse = Data(#"{"success":false,"message":"old helper","txmPresent":true}"#.utf8)
         let decoded = try JSONDecoder().decode(MadeiraJITRequest.Response.self, from: oldResponse)
         try check(decoded.failureStage == nil && decoded.diagnostics == nil,

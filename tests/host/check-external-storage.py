@@ -218,13 +218,22 @@ refresh_methods = '\n'.join(block(external_source, marker).replace('private func
     'private func invalidateCheckSuccess()'])
 refresh_types = '\n'.join(block(external_source, marker) for marker in ['struct Status:', 'enum CheckFeedback:', 'enum ConnectionIndicator:'])
 refresh_methods += '\n' + block(external_source, 'var connectionIndicator:')
+refresh_methods += '\n' + '\n'.join(block(external_source, marker) for marker in [
+    'var canChange:', 'var canChooseDownloadLibrary:', 'var changeBlockedReason:'])
 REFRESH = r'''
 import Foundation
 @MainActor final class LibraryModel {
     static let drive = URL(fileURLWithPath: "/tmp")
+    static let shared = LibraryModel()
+    var current: Int?, startingJIT: Int?
+    var launching = false
 }
+var wineRunning: Int32 = 0, serverRunning: Int32 = 0
+func wine_process_is_running() -> Int32 { wineRunning }
+func wineserver_is_running() -> Int32 { serverRunning }
 @MainActor final class SteamOwnedLibrary {
     static let shared = SteamOwnedLibrary()
+    var storageBusyReason: String?
     func externalStorageChanged() {}
 }
 @MainActor final class SteamGamesModel {
@@ -243,6 +252,7 @@ import Foundation
     var generation: UInt64 = 0, appliedGeneration: UInt64 = 0
     var checkFeedback: CheckFeedback = .idle
     var canMutateRuntime = true, failSave = false
+    var readOnly = false, accesses = 0
     let queue = DispatchQueue(label: "storage-refresh-test")
     let engine = Engine()
     func save(_ next: [Record]) -> Bool {
@@ -294,6 +304,26 @@ import Foundation
 }
 @main struct RefreshChecks {
     @MainActor static func main() async throws {
+        let controls = Store()
+        precondition(controls.canChange && controls.canChooseDownloadLibrary)
+        SteamOwnedLibrary.shared.storageBusyReason = "Checking unfinished downloads."
+        precondition(!controls.canChange && controls.canChooseDownloadLibrary)
+        precondition(controls.changeBlockedReason == "Checking unfinished downloads.")
+        SteamOwnedLibrary.shared.storageBusyReason = nil
+        precondition(controls.canChange, "finishing recovery restores mapping controls")
+        for state in 0..<5 {
+            controls.checking = state == 0
+            controls.busy = state == 1
+            controls.accesses = state == 2 ? 1 : 0
+            LibraryModel.shared.launching = state == 3
+            serverRunning = state == 4 ? 1 : 0
+            precondition(!controls.canChange && controls.canChooseDownloadLibrary)
+        }
+        serverRunning = 0
+        precondition(controls.canChange)
+        controls.readOnly = true
+        precondition(!controls.canChange && !controls.canChooseDownloadLibrary)
+        print("PASS: mapping controls reflect actual checks and runtime/storage owners; the future download default remains independent")
         let indicator = Store()
         indicator.records = []
         precondition(indicator.connectionIndicator == nil)

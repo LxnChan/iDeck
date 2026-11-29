@@ -305,6 +305,24 @@ func checkSpacePreparation(apps: URL) throws {
 }
 @main struct Checks {
     @MainActor static func main() async throws {
+        let pausing = Owner()
+        var release: CheckedContinuation<Void, Never>?
+        var closed = false
+        let audit = Task { @MainActor in
+            await withCheckedContinuation { release = $0 }
+            closed = true
+        }
+        pausing.recoveryTasks[900] = audit
+        pausing.downloads[900] = .init(state: .paused, isChecking: true)
+        while release == nil { await Task.yield() }
+        pausing.pauseRecoveryChecks()
+        check(audit.isCancelled && pausing.recoveryChecksPaused && pausing.hasRecoveryChecks && !closed,
+              "pause requests cancellation but keeps storage locked while the audit owns handles")
+        release?.resume()
+        while pausing.hasRecoveryChecks { try await Task.sleep(nanoseconds: 1_000_000) }
+        check(closed && pausing.downloads[900]?.isChecking == false,
+              "storage unlocks only after the audit closes, and the download can resume")
+        print("PASS: pausing automatic recovery waits for worker completion before unlocking storage")
         let fm = FileManager.default
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         let host = CommandLine.arguments[2]
@@ -329,6 +347,10 @@ func checkSpacePreparation(apps: URL) throws {
         owner.active = nil
         var reconnected = mount; reconnected.available = true
         DrivePaths.shared.replace([reconnected])
+        pausing.externalStorageChanged()
+        check(pausing.checks == 0, "paused checks do not restart during a storage refresh")
+        pausing.install(43)
+        check(pausing.queue == [43], "a paused recovery can still be resumed explicitly")
         owner.externalStorageChanged(); owner.externalStorageChanged()
         check(owner.checks == 1 && owner.storageInterruptions.count == 2, "reconnect starts one audit without losing the stop reason")
         print("PASS: production storage-loss policy cancels, prompts, removes automatic resumes and schedules reconnect checking")
@@ -448,6 +470,7 @@ struct DockGame { var id: Int; var library: String }
 }
 @MainActor final class ExternalStorage {
     static let shared = ExternalStorage()
+    func refresh() {}
     let suite = "ideck-download-location-" + UUID().uuidString
     lazy var preferences = UserDefaults(suiteName: suite)!
     let objectWillChange = Publisher()
@@ -468,6 +491,7 @@ struct DockGame { var id: Int; var library: String }
     var storageInterruptions: [Int: String] = [:]
     var recoveryTasks: [Int: Task<Void, Never>] = [:]
     var recoveryChecked = Set<Int>()
+    var recoveryChecksPaused = false
     var storageOperations = 0, checks = 0
     var inSession = false, sessionRunning = false
     var error: String?
@@ -479,7 +503,8 @@ struct DockGame { var id: Int; var library: String }
 '''
     policy += '\n'.join(block(owned, marker) for marker in [
         'struct Download: Equatable', 'func externalStorageChanged()', 'func fixedInstallLibrary(',
-        'func installLibrary(', 'func installSteamApps(', 'func install(_ appID:']) + '\n}\n'
+        'func installLibrary(', 'func installSteamApps(', 'func install(_ appID:',
+        'var hasRecoveryChecks:', 'func pauseRecoveryChecks()']) + '\n}\n'
     journal = downloader[downloader.index('final class JournalWriter {'):]
     progress = block(downloader, 'struct SteamDownloadProgress:')
     source.write_text(STUBS + '\n'.join(pieces) + '\n}\n' + journal + '\n' + progress + '\n' + policy + DRIVER, encoding='utf-8')

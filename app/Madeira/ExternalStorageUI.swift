@@ -64,6 +64,8 @@ struct ExternalStorageSection: View {
 
 struct ExternalStorageSettings: View {
     @ObservedObject private var storage = ExternalStorage.shared
+    @ObservedObject private var steam = SteamOwnedLibrary.shared
+    @ObservedObject private var library = LibraryModel.shared
     @State private var choosing = false
     @State private var remove: UUID?
     var body: some View {
@@ -71,12 +73,19 @@ struct ExternalStorageSettings: View {
             Section {
                 Button { choosing = true } label: { Label("Add or reauthorize folder", systemImage: "folder.badge.plus") }
                     .disabled(!storage.canChange)
-                if storage.busy { ProgressView("Checking folder access…") }
-                if !storage.canChange && !storage.busy {
-                    Text("Stop games, downloads, and save sync before changing storage.").font(.caption).foregroundStyle(.secondary)
+                if storage.busy || storage.checking { ProgressView("Checking folder access…") }
+                if let reason = storage.changeBlockedReason {
+                    Text(reason).font(.caption).foregroundStyle(.secondary)
+                }
+                if steam.hasRecoveryChecks {
+                    Button("Pause download checks to manage folders") { steam.pauseRecoveryChecks() }
+                        .disabled(steam.recoveryChecksPaused)
+                } else if steam.recoveryChecksPaused {
+                    Text("Download checks are paused. Resume a download on its game page to verify and continue it.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("Choose a writable folder on a connected external drive. Its contents appear under C:\\External. Files stay on that drive. Reauthorizing the same folder keeps its game paths.")
+                Text("Add up to 16 separate, non-overlapping folders from connected external drives. Their contents appear under C:\\External. Files stay on those drives. Reauthorizing the same folder keeps its game paths.")
             }
             ForEach(storage.records) { record in
                 Section(record.name) {
@@ -107,7 +116,7 @@ struct ExternalStorageSettings: View {
                        !storage.records.contains(where: { $0.relativeRoot + "/steamapps" == storage.downloadLibrary }) {
                         Text("Removed mapping (choose a location)").tag(storage.downloadLibrary)
                     }
-                }.disabled(!storage.canChange)
+                }.disabled(!storage.canChooseDownloadLibrary)
                 Text("New downloads start with this default. You can choose another location for one download on its install page. Updates and unfinished downloads keep their original location; an unavailable drive never falls back to internal storage.")
                     .font(.caption).foregroundStyle(.secondary)
             }

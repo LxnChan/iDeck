@@ -212,6 +212,7 @@ final class SteamOwnedLibrary: ObservableObject {
     private var storageInterruptions: [Int: String] = [:]
     private var recoveryTasks: [Int: Task<Void, Never>] = [:]
     private var recoveryChecked = Set<Int>()
+    @Published private(set) var recoveryChecksPaused = false
 
     private let session = SteamSession()
     /// The app's connection is closed while a game session (or Madeira Dock) holds the account.
@@ -233,6 +234,29 @@ final class SteamOwnedLibrary: ObservableObject {
     var storageBusy: Bool { active != nil || !recoveryTasks.isEmpty || storageOperations > 0 || hasActiveDownload || !cloudBusy.isEmpty || cloudBatchRunning || cloud.values.contains { value in
         switch value.phase { case .checking, .downloading, .uploading: return true; default: return false }
     } }
+    var hasRecoveryChecks: Bool { !recoveryTasks.isEmpty }
+    var storageBusyReason: String? {
+        if hasRecoveryChecks { return "Unfinished downloads on the reconnected drive are being checked. Wait for the checks or pause them below to manage folders." }
+        if active != nil || hasActiveDownload { return "Pause active and queued downloads before changing external folders." }
+        if storageOperations > 0 { return "Wait for the current install or file operation to finish before changing external folders." }
+        return storageBusy ? "Wait for Steam Cloud save sync to finish before changing external folders." : nil
+    }
+    /// Keep storage locked until cancellation has closed the audit's file handles.
+    func pauseRecoveryChecks() {
+        guard !recoveryChecksPaused else { return }
+        recoveryChecksPaused = true
+        let pending = recoveryTasks
+        for task in pending.values { task.cancel() }
+        Task { @MainActor in
+            for (id, task) in pending {
+                await task.value
+                recoveryTasks[id] = nil
+                downloads[id]?.isChecking = false
+                downloads[id]?.recovery = "Download check paused. Resume to verify existing files and continue the download."
+            }
+            ExternalStorage.shared.refresh()
+        }
+    }
     func game(_ appID: Int) -> SteamOwnedGame? { owned.first { $0.id == appID } }
 
     // MARK: Files
@@ -278,7 +302,7 @@ final class SteamOwnedLibrary: ObservableObject {
                 var item = downloads[id] ?? Download(state: .failed(message))
                 item.state = .failed(message); item.recovery = nil; item.isChecking = false
                 downloads[id] = item
-            } else if active?.id != id, !queue.contains(id), !recoveryChecked.contains(id), recoveryTasks.isEmpty,
+            } else if !recoveryChecksPaused, active?.id != id, !queue.contains(id), !recoveryChecked.contains(id), recoveryTasks.isEmpty,
                       storageOperations == 0, !inSession, !sessionRunning {
                 checkRecoveredDownload(id, library: library)
             }
