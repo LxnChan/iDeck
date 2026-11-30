@@ -42,7 +42,10 @@ def fixture(source):
     external = (ROOT / 'app/Madeira/ExternalStorageUI.swift').read_text(encoding='utf-8')
     types = header + '\n' + block(external, 'struct ExternalStorageIndicator: View')
     types += '\n' + block(source, 'private enum LibrarySettingsPage:')
-    tabs = block(source, 'TabView(selection:')
+    start = source.index('        TabView(selection:')
+    end = source.index('        .safeAreaInset(edge: .bottom)', start)
+    tabs = source[start:end]
+    assert '.tag(0)' in tabs and '.tag(1)' in tabs
     navigation = block(source, '@ToolbarContentBuilder private var libraryToolbar:')
     navigation += '\n' + block(source, '@ToolbarContentBuilder private var settingsToolbar:')
     start = source.index('    private var settings: some View')
