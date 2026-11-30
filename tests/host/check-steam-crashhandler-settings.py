@@ -55,7 +55,7 @@ assert "'build/ntdll-unix/'" in (ROOT / 'tools/build/runtime-input-key.py').read
 assert 'Add :IDeckSourceCommit string $GITHUB_SHA' in workflow
 assert "info['IDeckSourceCommit'] = git(ROOT, 'rev-parse', 'HEAD')" in historical
 assert 'Text(LibraryBuildIdentity.current)' in library
-assert library.count('LibraryAppHeader()') == 2
+assert library.count('LibraryAppHeader()') == 4
 assert '.toolbar(removing: .sidebarToggle)' in library
 assert 'LibraryHeaderAlignment' not in library
 print('PASS: settings placement, persistence, session isolation, runtime support, cache inputs and build stamp')

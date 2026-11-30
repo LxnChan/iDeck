@@ -103,7 +103,7 @@ private struct LayoutFixture: View {
     private var settingsQuery: String { settingsSearch }
     private var matchingSettingsPages: [LibrarySettingsPage] { LibrarySettingsPage.allCases }
     private func enableJIT() {}
-    private func switchTab(to value: Int) { tab = value }
+    private func updateMenuContext() {}
 
     var body: some View {
         // PRODUCTION_TABS

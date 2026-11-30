@@ -16,11 +16,12 @@ OUT.mkdir(parents=True, exist_ok=True)
 
 
 def run(*args, **kwargs):
-    return subprocess.run(args, check=True, text=True, **kwargs)
+    print('+', ' '.join(args), flush=True)
+    return subprocess.run(args, check=True, text=True, timeout=300, **kwargs)
 
 
 def output(*args):
-    return subprocess.check_output(args, text=True).strip()
+    return subprocess.check_output(args, text=True, timeout=180).strip()
 
 
 def block(source, marker):
@@ -42,15 +43,14 @@ def fixture(source):
     external = (ROOT / 'app/Madeira/ExternalStorageUI.swift').read_text(encoding='utf-8')
     types = header + '\n' + block(external, 'struct ExternalStorageIndicator: View')
     types += '\n' + block(source, 'private enum LibrarySettingsPage:')
-    start = source.index('        TabView(selection:')
-    end = source.index('        .safeAreaInset(edge: .bottom)', start)
-    tabs = source[start:end]
-    assert '.tag(0)' in tabs and '.tag(1)' in tabs
+    tabs = 'navigation'
     navigation = block(source, '@ToolbarContentBuilder private var libraryToolbar:')
     navigation += '\n' + block(source, '@ToolbarContentBuilder private var settingsToolbar:')
-    start = source.index('    private var settings: some View')
-    end = source.index('        .onChange(of: settingsPage)', start)
-    navigation += '\n' + source[start:end] + '\n    }\n'
+    for marker in ['private var navigation:', 'private var padNavigation:', 'private var phoneNavigation:',
+                   '@ToolbarContentBuilder private var sectionSwitcher:',
+                   '@ViewBuilder private var settingsSelection:', 'private var settings:',
+                   'private func switchTab(to']:
+        navigation += '\n' + block(source, marker)
     start = source.index('    private var settingsMenu: some View')
     end = source.index('        .onChange(of: settingsSearch)', start)
     navigation += '\n' + source[start:end] + '\n    }\n'

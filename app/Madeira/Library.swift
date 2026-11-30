@@ -2666,43 +2666,14 @@ struct LibraryView: View {
             }
     }
     var body: some View {
-        // The system tab bar: on iOS 26 it is the floating Liquid Glass bar whose
-        // glass selection slides between the tabs and follows a drag. Icons only; the
-        // names stay for VoiceOver.
-        TabView(selection: Binding(get: { tab }, set: { switchTab(to: $0) })) {
-            NavigationStack {
-                library
-                    .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
-                    .searchable(text: $search, prompt: "Search your library")
-                    .navigationTitle("")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        LibraryAppHeader()
-                        libraryToolbar
-                    }
-                    .toolbarBackground(.regularMaterial, for: .navigationBar)
-                    .toolbarBackground({
-                        #if compiler(>=6.2)
-                        if #available(iOS 26.0, *) { return Visibility.automatic }
-                        #endif
-                        return Visibility.visible
-                    }(), for: .navigationBar)
-            }
-            .tabItem { Image(systemName: "square.grid.2x2.fill").accessibilityLabel("Library") }
-            .tag(0)
-            settings
-                .tabItem { Image(systemName: "gearshape.fill").accessibilityLabel("Settings") }
-                .tag(1)
-        }
+        navigation
         .safeAreaInset(edge: .bottom) {
             if controller.connected {
                 Label("\(controller.name) · A Select · B Back · LB/RB Tabs", systemImage: "gamecontroller.fill")
                     .font(.caption).padding(8).frame(maxWidth: .infinity).background(.ultraThinMaterial)
             }
         }
-        // On the tab view, not inside one tab's page: an alert attached to the Library
-        // page cannot present while Settings is showing, so an error raised there (its
-        // Enable JIT, for one) waited until the Library tab came back.
+        // Presentations belong to the stable navigation container, including Settings.
         .alert(jitProblem == nil && jitDDIProblem == nil && !jitServiceProblem ? "Library" : "Couldn't Enable JIT",
                isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             if let jitProblem { jitConnectionActions(jitProblem, retry: enableJIT) { model.error = nil } }
@@ -2728,6 +2699,18 @@ struct LibraryView: View {
         } message: {
             Text(networkChecker.alertMessage)
         }
+        .alert("Restart Madeira", isPresented: $restartNotice) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Close Madeira from the app switcher and open it again to switch interfaces.")
+        }
+        .sheet(item: $settingsSheet, onDismiss: { settingsRefresh += 1 }) { sheet in
+            switch sheet {
+            case .allSettings: AllSettingsView()
+            case .steamSignIn: SteamSignInView()
+            case .dock: MadeiraDockView(start: startDock)
+            }
+        }
         .fullScreenCover(isPresented: $onboarding.presented) { OnboardingView() }
         .onAppear {
             // An ended desktop session's surface never stays over the library.
@@ -2744,10 +2727,7 @@ struct LibraryView: View {
         .onAppear {
             LogStore.shared.log("[library-sections] native-steam=\(SteamOwnedLibrary.enabled ? 1 : 0) sections=\(SteamGamesSection.shown ? 1 : 0) collapse=\(SteamGamesSection.collapsible ? 1 : 0)")
         }
-        // ml1216: a session replaces the library (ContentView), and the skin's run-loop
-        // observer, display link and view walks kept running on the main thread through
-        // the whole game. Stop with the library; it starts again when the library returns
-        // on either tab (start() does nothing while liquid metal is off).
+        // Stop the skin's render work while a session replaces the library.
         .onAppear { GlassSkin.shared.start() }
         .onDisappear { GlassSkin.shared.stop() }
         .onReceive(NotificationCenter.default.publisher(for: .appMenuNavigate)) { notice in
@@ -2763,6 +2743,100 @@ struct LibraryView: View {
         }
         .onReceive(controller.commands) { command in
             if selected == nil, !browser, !onboarding.presented, command == "tab" { switchTab(to: 1 - tab) }
+        }
+    }
+    private var navigation: some View {
+        Group {
+            if horizontalSizeClass == .regular { padNavigation }
+            else { phoneNavigation }
+        }
+        .onChange(of: settingsPage) { _, _ in
+            settingsPath = NavigationPath()
+            updateMenuContext()
+        }
+    }
+    @ToolbarContentBuilder private var sectionSwitcher: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            Picker("Section", selection: Binding(get: { tab }, set: { switchTab(to: $0) })) {
+                Label("Library", systemImage: "square.grid.2x2.fill").tag(0)
+                Label("Settings", systemImage: "gearshape.fill").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .labelStyle(.iconOnly)
+            .fixedSize()
+            .accessibilityIdentifier("library-section-switcher")
+        }
+    }
+    private var padNavigation: some View {
+        // One split view owns the iPad's top row. A TabView around a split view
+        // gives its sidebar another navigation row beneath the tab bar.
+        NavigationSplitView(columnVisibility: Binding(get: {
+            tab == 0 ? .detailOnly : settingsColumns
+        }, set: { if tab == 1 { settingsColumns = $0 } })) {
+            settingsMenu
+                .navigationTitle("")
+                .navigationBarTitleDisplayMode(.inline)
+                .navigationSplitViewColumnWidth(min: 320, ideal: 340, max: 380)
+                .toolbar(removing: .sidebarToggle)
+                .toolbar { LibraryAppHeader(); settingsToolbar }
+        } detail: {
+            NavigationStack(path: $settingsPath) {
+                Group {
+                    if tab == 0 {
+                        library
+                            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+                            .searchable(text: $search, prompt: "Search your library")
+                            .navigationTitle("")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar { LibraryAppHeader(); libraryToolbar }
+                    } else {
+                        settingsSelection
+                            .navigationTitle("")
+                            .toolbar {
+                                ToolbarItem(placement: .topBarTrailing) {
+                                    Button {
+                                        settingsColumns = settingsColumns == .detailOnly ? .all : .detailOnly
+                                    } label: {
+                                        Label("Toggle Sidebar", systemImage: "sidebar.left")
+                                    }
+                                    .accessibilityIdentifier("settings-sidebar-toggle")
+                                }
+                            }
+                    }
+                }
+                .toolbar(removing: .sidebarToggle)
+                .toolbar { sectionSwitcher }
+                .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+        .navigationSplitViewStyle(.balanced)
+    }
+    private var phoneNavigation: some View {
+        // Compact layouts retain the system bottom tab bar and pushed settings pages.
+        TabView(selection: Binding(get: { tab }, set: { switchTab(to: $0) })) {
+            NavigationStack {
+                library
+                    .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+                    .searchable(text: $search, prompt: "Search your library")
+                    .navigationTitle("")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        LibraryAppHeader()
+                        libraryToolbar
+                    }
+                    .toolbarBackground(.regularMaterial, for: .navigationBar)
+                    .toolbarBackground({
+                        #if compiler(>=6.2)
+                        if #available(iOS 26.0, *) { return Visibility.automatic }
+                        #endif
+                        return Visibility.visible
+                    }(), for: .navigationBar)
+            }
+            .tabItem { Image(systemName: "square.grid.2x2.fill").accessibilityLabel("Library") }
+            .tag(0)
+            settings
+                .tabItem { Image(systemName: "gearshape.fill").accessibilityLabel("Settings") }
+                .tag(1)
         }
     }
     @ToolbarContentBuilder private var libraryToolbar: some ToolbarContent {
@@ -2823,7 +2897,12 @@ struct LibraryView: View {
     }
     private func switchTab(to newTab: Int) {
         guard newTab != tab else { return }
-        withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .default) { tab = newTab }
+        withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .default) {
+            tab = newTab
+            settingsColumns = .all
+            settingsCompactColumn = .sidebar
+            settingsPath = NavigationPath()
+        }
         updateMenuContext()
     }
     private func updateMenuContext() {
@@ -2858,6 +2937,16 @@ struct LibraryView: View {
             }
         }
     }
+    @ViewBuilder private var settingsSelection: some View {
+        if matchingSettingsPages.isEmpty {
+            ContentUnavailableView.search(text: settingsQuery)
+        } else if let settingsPage {
+            settingsDetail(settingsPage)
+        } else {
+            ContentUnavailableView("Select a Category", systemImage: "gearshape",
+                                   description: Text("Choose a settings category in the sidebar."))
+        }
+    }
     private var settings: some View {
         // Native columns provide sidebar visibility, selection, and compact navigation.
         NavigationSplitView(columnVisibility: $settingsColumns, preferredCompactColumn: $settingsCompactColumn) {
@@ -2872,51 +2961,11 @@ struct LibraryView: View {
                 }
         } detail: {
             NavigationStack(path: $settingsPath) {
-                Group {
-                    if matchingSettingsPages.isEmpty {
-                        ContentUnavailableView.search(text: settingsQuery)
-                    } else if let settingsPage {
-                        settingsDetail(settingsPage)
-                    } else {
-                        ContentUnavailableView("Select a Category", systemImage: "gearshape",
-                                               description: Text("Choose a settings category in the sidebar."))
-                    }
-                }
-                // Apply this inside the detail stack, where the split view
-                // installs its default item, rather than on the outer container.
+                settingsSelection
                 .toolbar(removing: .sidebarToggle)
-                .toolbar {
-                    if horizontalSizeClass == .regular {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button {
-                                settingsColumns = settingsColumns == .detailOnly ? .all : .detailOnly
-                            } label: {
-                                Label("Toggle Sidebar", systemImage: "sidebar.left")
-                            }
-                            .accessibilityIdentifier("settings-sidebar-toggle")
-                        }
-                    }
-                }
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .onChange(of: settingsPage) { _, _ in
-            settingsPath = NavigationPath()
-            updateMenuContext()
-        }
-        .alert("Restart Madeira", isPresented: $restartNotice) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Close Madeira from the app switcher and open it again to switch interfaces.")
-        }
-        // Presentation stays on the stable settings container as pages and rows change.
-        .sheet(item: $settingsSheet, onDismiss: { settingsRefresh += 1 }) { sheet in
-            switch sheet {
-            case .allSettings: AllSettingsView()
-            case .steamSignIn: SteamSignInView()
-            case .dock: MadeiraDockView(start: startDock)
-            }
-        }
     }
     private var settingsMenu: some View {
         List(selection: $settingsPage) {

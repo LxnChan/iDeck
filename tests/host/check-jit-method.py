@@ -164,12 +164,12 @@ require("timeout: 90, timeoutError: .builtInTimedOut" in setup
 library_source = (app / "Library.swift").read_text()
 require("if let jitProblem { jitConnectionActions(jitProblem, retry: enableJIT) { model.error = nil } }" in library_source,
         "the library's JIT error offers Pair Again and LocalDevVPN (or the shortcut)")
-# The error alert hangs off LibraryView's tab view, so it presents from Settings too
+# The error alert hangs off LibraryView's navigation container, so it presents from Settings too
 # (an alert inside the Library page waited until that tab came back).
 body = library_source[library_source.index('struct LibraryView: View {'):]
 body = body[body.index('    var body: some View {'):body.index('    @ToolbarContentBuilder private var libraryToolbar')]
 require('.alert(jitProblem == nil && jitDDIProblem == nil && !jitServiceProblem ? "Library" : "Couldn\'t Enable JIT"' in body,
-        "the library's error alert is on the tab view, shown on the Settings tab as well")
+        "the library's error alert is on the shared container, shown in Settings as well")
 require('Button("Redownload DDI")' in body and "jit.redownloadDDI()" in body,
         "the library JIT error offers DDI recovery directly")
 require('parts.scheme = "localdevvpn"; parts.host = "enable"' in setup
