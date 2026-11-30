@@ -444,8 +444,8 @@ indicator_ui = block(ui_source, 'struct ExternalStorageIndicator: View')
 for marker in ['case .connected: return .green', 'case .partial: return .yellow', 'case .unavailable: return .red',
                '.accessibilityLabel(status.label)']:
     assert marker in indicator_ui
-title = block((APP / 'Library.swift').read_text(encoding='utf-8'), 'struct LibraryTitleText: View')
-assert title.index('Image(systemName: jit') < title.index('ExternalStorageIndicator()')
+title_ui = block((APP / 'Library.swift').read_text(encoding='utf-8'), 'private struct LibraryAppIdentity: View')
+assert title_ui.index('jitState.enabled') < title_ui.index('ExternalStorageIndicator()')
 assert 'storage.checkConnectedFolders()' in ui_source
 assert 'Label("Add or reauthorize folder", systemImage: "folder.badge.plus") }\n                    .disabled' not in ui_source
 assert 'guard canChange' not in block(external_source, 'func add(_ url:')

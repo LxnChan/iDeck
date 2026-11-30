@@ -1515,6 +1515,7 @@ struct ContentView: View {
         }
         .onAppear {
             library.refreshFlag()
+            AppMenuContext.shared.start()
             jit_install_trap_handler()
             entitlements = EntitlementStatus.check()
             logEntitlementStatus()
@@ -1595,6 +1596,11 @@ struct ContentView: View {
         // now or, from a cold start, once the library is up.
         .onReceive(ShortcutRouter.shared.$pendingExe) { _ in launchPendingShortcut() }
         .onChange(of: library.enabled) { _, _ in launchPendingShortcut() }
+        .onReceive(NotificationCenter.default.publisher(for: .appMenuNavigate)) { _ in
+            guard library.current == nil, !ideck.running else { return }
+            ideckAdvanced = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .appMenuEnableJIT)) { _ in enableJIT() }
         .onReceive(NotificationCenter.default.publisher(for: .appMenuAddCustomGame)) { _ in handleMenuAddCustomGame() }
         .onReceive(NotificationCenter.default.publisher(for: .appMenuLaunchDesktop)) { _ in handleMenuLaunchDesktop() }
         .onReceive(NotificationCenter.default.publisher(for: .appMenuLaunchSteamDesktop)) { _ in handleMenuLaunchSteamDesktop() }

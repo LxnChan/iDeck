@@ -55,7 +55,9 @@ assert "'build/ntdll-unix/'" in (ROOT / 'tools/build/runtime-input-key.py').read
 assert 'Add :IDeckSourceCommit string $GITHUB_SHA' in workflow
 assert "info['IDeckSourceCommit'] = git(ROOT, 'rev-parse', 'HEAD')" in historical
 assert 'Text(LibraryBuildIdentity.current)' in library
-assert '.font(.title2.bold())' in library and 'withTextStyle: .title2' in library
+assert library.count('LibraryAppHeader()') == 2
+assert '.toolbar(removing: .sidebarToggle)' in library
+assert 'LibraryHeaderAlignment' not in library
 print('PASS: settings placement, persistence, session isolation, runtime support, cache inputs and build stamp')
 
 
@@ -128,15 +130,19 @@ int main(void) {
 }
 '''
 
-identity = library[library.index('enum LibraryBuildIdentity {'):library.index('\n/// Two compact lines')]
+identity = library[library.index('enum LibraryBuildIdentity {'):library.index('\n/// Whether JIT is available')]
 profile = library[library.index('private struct SteamSettingsProfile {'):library.index('private struct SteamSettingsAccountRow:')]
 swift_test = r'''
 assert(LibraryBuildIdentity.label(["CFBundleShortVersionString": "0.1.3", "CFBundleVersion": "237",
-    "IDeckSourceCommit": "abcdef0"]) == "Build 237")
-assert(LibraryBuildIdentity.label([:]) == "Build unknown")
-assert(LibraryBuildIdentity.label(["CFBundleVersion": "301", "MadeiraBuild": "old diagnostic label"]) == "Build 301")
-assert(LibraryBuildIdentity.label(["CFBundleVersion": 237]) == "Build unknown")
-print("PASS: unified installed build label and missing metadata fallback")
+    "IDeckSourceCommit": "abcdef0"]) == "Build 237 · abcdef0")
+assert(LibraryBuildIdentity.label([:]) == "Build unknown · local")
+assert(LibraryBuildIdentity.label(["CFBundleVersion": "301", "MadeiraBuild": "old diagnostic label"]) == "Build 301 · local")
+assert(LibraryBuildIdentity.label(["CFBundleVersion": 237]) == "Build unknown · local")
+assert(LibraryBuildIdentity.label(["CFBundleVersion": "309", "IDeckSourceCommit": "ABCDEF0123456789"]) == "Build 309 · abcdef0")
+for bad in ["", "123456", "ggggggg", String(repeating: "a", count: 41), "abcdef0\n"] {
+    assert(LibraryBuildIdentity.label(["IDeckSourceCommit": bad]) == "Build unknown · local")
+}
+print("PASS: installed build and short commit labels, malformed metadata, and local fallback")
 
 func token(_ claims: String) -> String {
     let payload = Data(claims.utf8).base64EncodedString()

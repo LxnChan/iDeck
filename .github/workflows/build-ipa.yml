@@ -106,6 +106,7 @@ jobs:
           python3 -B tests/host/check-config-catalog.py
           python3 -B tests/host/check-console-headless.py
           python3 -B tests/host/check-steam-crashhandler-settings.py
+          python3 -B tests/host/check-app-menus.py --require-swift
           python3 -B tests/host/check-steam-offline-launch.py
           python3 -B tests/host/check-steam-cloud-launch.py --require-swift
           python3 -B tests/host/check-steam-cm-transport.py --require-swift

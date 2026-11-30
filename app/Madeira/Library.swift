@@ -1437,17 +1437,59 @@ enum LibraryRendererBadge {
     }
 }
 
-/// The app title and build identity at the leading edge of the navigation bar,
-/// on the row of the toolbar buttons, with no Liquid Glass capsule
-/// behind it on iOS 26. LibraryHeaderAlignment lines its first letter up with
-/// the search field below.
-struct LibraryLargeTitle: ToolbarContent {
+/// Both tabs use the same leading toolbar item and system insets. Sidebar controls
+/// stay in the detail column so they never displace the app identity.
+struct LibraryAppHeader: ToolbarContent {
     var body: some ToolbarContent {
         if #available(iOS 26.0, *) {
-            ToolbarItem(placement: .topBarLeading) { LibraryTitleText() }.sharedBackgroundVisibility(.hidden)
+            ToolbarItem(placement: .topBarLeading) { LibraryAppIdentity() }
+                .sharedBackgroundVisibility(.hidden)
         } else {
-            ToolbarItem(placement: .topBarLeading) { LibraryTitleText() }
+            ToolbarItem(placement: .topBarLeading) { LibraryAppIdentity() }
         }
+    }
+}
+
+private struct LibraryAppIdentity: View {
+    @ObservedObject private var jitState = LibraryJITState.shared
+    @State private var showingJITStatus = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(IDeckState.enabled ? "iDeck" : "Madeira")
+                    .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Button {
+                    jitState.refresh()
+                    showingJITStatus.toggle()
+                } label: {
+                    Image(systemName: jitState.enabled ? "bolt.fill" : "bolt")
+                        .font(.subheadline.weight(.thin))
+                        .foregroundStyle(jitState.enabled ? Color.accentColor : Color.primary)
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(minWidth: 32, minHeight: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(jitState.enabled ? "JIT enabled" : "JIT not enabled")
+                .accessibilityHint("Show JIT status")
+                .popover(isPresented: $showingJITStatus, arrowEdge: .top) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(jitState.enabled ? "JIT enabled" : "JIT not enabled").font(.headline)
+                        Text(jitState.enabled ? "JIT is ready for game launches." : "Enable JIT before starting a game.")
+                    }
+                    .font(.subheadline).padding(16)
+                    .frame(idealWidth: 280, maxWidth: 300, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .presentationCompactAdaptation(.popover)
+                }
+                ExternalStorageIndicator().font(.subheadline)
+            }
+            Text(LibraryBuildIdentity.current)
+                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                .lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -1455,65 +1497,17 @@ struct LibraryLargeTitle: ToolbarContent {
 enum LibraryBuildIdentity {
     static func label(_ info: [String: Any]) -> String {
         let build = info["CFBundleVersion"] as? String ?? "unknown"
-        return "Build \(build)"
+        let commit = info["IDeckSourceCommit"] as? String ?? ""
+        let valid = (7...40).contains(commit.count) && commit.utf8.allSatisfy {
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        }
+        return "Build \(build) · \(valid ? String(commit.prefix(7)).lowercased() : "local")"
     }
     static var current: String { label(Bundle.main.infoDictionary ?? [:]) }
 }
 
-/// Two compact lines fit the inline toolbar: title + JIT + storage, then build identity.
-/// The bolt follows the title's cap height and reflects the debugger state.
-struct LibraryTitleText: View {
-    @ObservedObject private var alignment = LibraryHeaderAlignment.shared
-    @ObservedObject private var jitState = LibraryJITState.shared
-    @State private var showingJITStatus = false
-    var body: some View {
-        let jit = jitState.enabled
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(LibraryHeaderAlignment.title).accessibilityAddTraits(.isHeader)
-                Button {
-                    jitState.refresh()
-                    showingJITStatus.toggle()
-                } label: {
-                    Image(systemName: jit ? "bolt.fill" : "bolt")
-                        .font(.system(size: LibraryHeaderAlignment.titleFont().pointSize * 0.53, weight: .thin))
-                        .foregroundStyle(jit ? Color.accentColor : Color.primary)
-                        .contentTransition(.symbolEffect(.replace))
-                        .frame(minWidth: 32, minHeight: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .alignmentGuide(.firstTextBaseline) { d in d.height / 2 + LibraryHeaderAlignment.titleFont().capHeight / 2 }
-                .accessibilityLabel(jit ? "JIT enabled" : "JIT not enabled")
-                .accessibilityHint("Show JIT status")
-                .popover(isPresented: $showingJITStatus, arrowEdge: .top) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(jit ? "JIT enabled" : "JIT not enabled").font(.headline)
-                        Text(jit ? "JIT is ready for game launches." : "Enable JIT before starting a game.")
-                    }
-                    .font(.subheadline)
-                    .padding(16)
-                    .frame(idealWidth: 280, maxWidth: 300, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .presentationCompactAdaptation(.popover)
-                }
-                ExternalStorageIndicator()
-                    .font(.system(size: LibraryHeaderAlignment.titleFont().pointSize * 0.53))
-                    .alignmentGuide(.firstTextBaseline) { d in d.height / 2 + LibraryHeaderAlignment.titleFont().capHeight / 2 }
-            }.font(.title2.bold())
-            Text(LibraryBuildIdentity.current)
-                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                .lineLimit(1).minimumScaleFactor(0.7)
-                .accessibilityLabel(LibraryBuildIdentity.current)
-        }
-        .fixedSize()
-        .offset(x: alignment.shift)
-        .background(LibraryTitleAnchor())   // after the offset: marks where the text is laid out
-    }
-}
-
 /// Whether JIT is available (the debugger is attached), checked every 2 s like
-/// LibraryStatus. Shared by the title's bolt and the Enable JIT buttons, which
+/// LibraryStatus. Shared by the system menus and Enable JIT buttons, which
 /// are disabled once it is.
 final class LibraryJITState: ObservableObject {
     static let shared = LibraryJITState()
@@ -1528,259 +1522,6 @@ final class LibraryJITState: ObservableObject {
         let now = StikJITHelper.ready
         guard now != enabled else { return }
         withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .default) { enabled = now }
-    }
-}
-
-/// Lines the large title's first letter up with the search field below it. The
-/// navigation bar's leading inset differs between iOS versions (the title sat
-/// 4 pt inside the field on iOS 26.2 and level with its edge on iOS 27, before
-/// the glyph's own side bearing), so the offset is measured: the field's leading
-/// edge and the title's frame, both in window coordinates, less the side
-/// bearing of the title's first glyph. Checked in the iOS 26.2 and iOS 27
-/// simulators: the M starts on the field's edge to the pixel on both.
-final class LibraryHeaderAlignment: ObservableObject {
-    static let shared = LibraryHeaderAlignment()
-    static var title: String { IDeckState.enabled ? "iDeck" : "Madeira" }
-    @Published private(set) var shift: CGFloat = 0
-    weak var field: UIView?
-    weak var anchor: UIView?
-    private var pending = false
-
-    /// Called from layout passes; measures once they have finished, when the
-    /// search field and the title are both at their final positions.
-    func update() {
-        guard !pending else { return }
-        pending = true
-        DispatchQueue.main.async { self.pending = false; self.measure(retries: 0) }
-    }
-    private func measure(retries: Int) {
-        guard let field, let anchor, let window = field.window, anchor.window === window else { return }
-        guard field.bounds.width > 0, anchor.bounds.width > 0 else {   // not laid out yet
-            if retries < 20 { DispatchQueue.main.async { self.measure(retries: retries + 1) } }
-            return
-        }
-        let fieldX = field.convert(field.bounds, to: nil).minX
-        let titleX = anchor.convert(anchor.bounds, to: nil).minX
-        let scale = window.screen.scale
-        let target = ((fieldX - titleX - Self.inkInset()) * scale).rounded() / scale
-        if abs(target - shift) > 0.01 { shift = target }
-    }
-
-    /// Match the title2 SwiftUI style used above, including its glyph bearings.
-    static func titleFont() -> UIFont {
-        let base = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .title2)
-        return UIFont(descriptor: base.withSymbolicTraits(.traitBold) ?? base, size: 0)
-    }
-
-    /// How far the first glyph's ink starts right of the text's origin, in the
-    /// title's font.
-    static func inkInset() -> CGFloat {
-        let font = titleFont() as CTFont
-        guard var unit = title.utf16.first else { return 0 }
-        var glyph: CGGlyph = 0
-        guard CTFontGetGlyphsForCharacters(font, &unit, &glyph, 1) else { return 0 }
-        var rect = CGRect.zero
-        CTFontGetBoundingRectsForGlyphs(font, .horizontal, &glyph, &rect, 1)
-        return rect.minX
-    }
-}
-
-/// Marks where the title's text is laid out (before its alignment offset).
-struct LibraryTitleAnchor: UIViewRepresentable {
-    func makeUIView(context: Context) -> Anchor { Anchor() }
-    func updateUIView(_ view: Anchor, context: Context) {}
-    final class Anchor: UIView {
-        override init(frame: CGRect) { super.init(frame: frame); isUserInteractionEnabled = false }
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-        override func didMoveToWindow() { super.didMoveToWindow(); report() }
-        override func layoutSubviews() { super.layoutSubviews(); report() }
-        private func report() {
-            guard window != nil else { return }
-            LibraryHeaderAlignment.shared.anchor = self
-            LibraryHeaderAlignment.shared.update()
-        }
-    }
-}
-
-/// A search controller whose bar reports its layout to LibraryHeaderAlignment.
-final class ReportingSearchController: UISearchController {
-    private lazy var reportingBar = ReportingSearchBar()
-    override var searchBar: UISearchBar { reportingBar }
-}
-final class ReportingSearchBar: UISearchBar {
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        LibraryHeaderAlignment.shared.field = searchTextField
-        LibraryHeaderAlignment.shared.update()
-    }
-}
-
-/// The library's search field: the system search bar (Liquid Glass on iOS 26),
-/// stacked under the navigation bar at full width, with the Madeira title and
-/// the toolbar buttons on the row above it. A UISearchController on the
-/// NavigationStack's own navigation item: `.searchable` shows nothing here (the
-/// TabView sits inside the NavigationStack). Removed again when the library
-/// goes away, so the developer screen has no search bar. Checked in the iOS
-/// simulator: the title and the toolbar buttons share a centre line, and the
-/// field spans the screen on both tabs.
-struct LibraryNavSearch: UIViewControllerRepresentable {
-    @Binding var text: String
-    let placeholder: String
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-    func makeUIViewController(context: Context) -> Host {
-        let host = Host()
-        host.coordinator = context.coordinator
-        return host
-    }
-    func updateUIViewController(_ host: Host, context: Context) {
-        context.coordinator.parent = self
-        host.apply()
-        // SwiftUI rebuilds the navigation item when the toolbar changes (the
-        // library's buttons leave with the Settings tab) and can drop the search
-        // controller on the way; put it back once that update has landed.
-        DispatchQueue.main.async { host.apply() }
-    }
-    static func dismantleUIViewController(_ host: Host, coordinator: Coordinator) { host.remove() }
-
-    final class Coordinator: NSObject, UISearchResultsUpdating, UISearchBarDelegate, UIGestureRecognizerDelegate {
-        var parent: LibraryNavSearch
-        let controller = ReportingSearchController(searchResultsController: nil)
-        private var outsideTap: UITapGestureRecognizer?
-        var bar: UISearchBar { controller.searchBar }
-
-        init(_ parent: LibraryNavSearch) {
-            self.parent = parent
-            super.init()
-            controller.obscuresBackgroundDuringPresentation = false
-            controller.hidesNavigationBarDuringPresentation = false
-            controller.searchResultsUpdater = self
-            bar.delegate = self
-            bar.autocapitalizationType = .none
-            bar.autocorrectionType = .no
-            bar.returnKeyType = .search
-        }
-        func updateSearchResults(for searchController: UISearchController) {
-            let t = searchController.searchBar.text ?? ""
-            if t != parent.text { parent.text = t }
-        }
-        func searchBarSearchButtonClicked(_ searchBar: UISearchBar) { searchBar.resignFirstResponder() }
-
-        // While the field is being edited, any tap outside it closes the keyboard.
-        // The tap still reaches whatever was tapped (cancelsTouchesInView = false).
-        func searchBarTextDidBeginEditing(_ searchBar: UISearchBar) {
-            guard outsideTap == nil, let window = searchBar.window else { return }
-            let tap = UITapGestureRecognizer(target: self, action: #selector(tappedOutside))
-            tap.cancelsTouchesInView = false
-            tap.delegate = self
-            window.addGestureRecognizer(tap)
-            outsideTap = tap
-        }
-        func searchBarTextDidEndEditing(_ searchBar: UISearchBar) {
-            if let tap = outsideTap { tap.view?.removeGestureRecognizer(tap) }
-            outsideTap = nil
-        }
-        @objc private func tappedOutside() { bar.resignFirstResponder() }
-
-        /// A tab switch squeezes the field a little and lets it spring back, like
-        /// a Liquid Glass control answering a touch (there is no public call that
-        /// plays the glass's own touch response). The system spring, on the bar's
-        /// layer only, so the navigation bar's layout never sees a transform.
-        /// Checked in the iOS 27 simulator (at 4%; now 1.5%): in, a slight overshoot,
-        /// settled in about half a second, running alongside the toolbar's glass morph.
-        func squeeze() {
-            guard !UIAccessibility.isReduceMotionEnabled else { return }
-            let layer = bar.layer
-            let now = layer.convertTime(CACurrentMediaTime(), from: nil)
-            let squeezed = 0.985, inTime = 0.12
-            let back = CASpringAnimation(perceptualDuration: 0.5, bounce: 0.5)
-            back.keyPath = "transform.scale"
-            back.fromValue = squeezed
-            back.toValue = 1
-            back.beginTime = now + inTime
-            back.duration = back.settlingDuration
-            back.fillMode = .backwards   // holds the squeezed size until it starts
-            let inward = CABasicAnimation(keyPath: "transform.scale")
-            inward.fromValue = 1
-            inward.toValue = squeezed
-            inward.beginTime = now
-            inward.duration = inTime
-            inward.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            layer.add(back, forKey: "madeira.search.squeeze.back")
-            layer.add(inward, forKey: "madeira.search.squeeze.in")   // added last: shown over the held spring
-        }
-        func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            !(touch.view?.isDescendant(of: bar) ?? false)
-        }
-        func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
-    }
-
-    final class Host: UIViewController {
-        weak var coordinator: Coordinator?
-        private weak var owner: UIViewController?
-        override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); apply() }
-
-        func apply() {
-            guard let c = coordinator else { return }
-            if c.bar.text != c.parent.text { c.bar.text = c.parent.text }
-            if c.bar.placeholder != c.parent.placeholder {
-                if c.bar.placeholder != nil {   // a tab switch: crossfade instead of jumping
-                    let fade = CATransition(); fade.type = .fade; fade.duration = 0.25
-                    c.bar.searchTextField.layer.add(fade, forKey: "madeira.search.fade")
-                    c.squeeze()
-                }
-                c.bar.placeholder = c.parent.placeholder
-            }
-            // The NavigationStack's own view controller owns the navigation item.
-            var vc: UIViewController? = self
-            while let v = vc, !(v.parent is UINavigationController) { vc = v.parent }
-            guard let target = vc else { return }
-            owner = target
-            let item = target.navigationItem
-            if item.searchController !== c.controller { item.searchController = c.controller }
-            if item.preferredSearchBarPlacement != .stacked { item.preferredSearchBarPlacement = .stacked }
-            if item.hidesSearchBarWhenScrolling { item.hidesSearchBarWhenScrolling = false }
-            // iOS 26 otherwise moves it to the bottom of an iPhone screen, beside the tab bar.
-            if #available(iOS 26.0, *), item.searchBarPlacementAllowsToolbarIntegration {
-                item.searchBarPlacementAllowsToolbarIntegration = false
-            }
-
-            // On iOS 17/18 (or when built with a pre-iOS 26 SDK), ensure the navigation bar &
-            // stacked search controller have a frosted blur material background, preventing scrolled
-            // library cards and settings rows from bleeding transparently behind the header.
-            // On iOS 26/27 with the native SDK, the system draws its own soft scroll-edge blur and Liquid Glass.
-            #if compiler(>=6.2)
-            let needsLegacyBarBackground: Bool = {
-                if #available(iOS 26.0, *) { return false }
-                return true
-            }()
-            #else
-            let needsLegacyBarBackground = true
-            #endif
-            if needsLegacyBarBackground {
-                let appearance = UINavigationBarAppearance()
-                appearance.configureWithDefaultBackground()
-                appearance.backgroundEffect = UIBlurEffect(style: .systemMaterial)
-                item.standardAppearance = appearance
-                item.compactAppearance = appearance
-                item.scrollEdgeAppearance = appearance
-                if #available(iOS 15.0, *) {
-                    item.compactScrollEdgeAppearance = appearance
-                }
-                if let navBar = target.navigationController?.navigationBar {
-                    navBar.standardAppearance = appearance
-                    navBar.compactAppearance = appearance
-                    navBar.scrollEdgeAppearance = appearance
-                    if #available(iOS 15.0, *) {
-                        navBar.compactScrollEdgeAppearance = appearance
-                    }
-                }
-            }
-        }
-        func remove() {
-            coordinator?.bar.resignFirstResponder()
-            if let owner, owner.navigationItem.searchController === coordinator?.controller { owner.navigationItem.searchController = nil }
-        }
     }
 }
 
@@ -2927,12 +2668,11 @@ struct LibraryView: View {
             NavigationStack {
                 library
                     .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
-                    .background(LibraryNavSearch(text: $search, placeholder: "Search your library")
-                        .frame(width: 0, height: 0))
+                    .searchable(text: $search, prompt: "Search your library")
                     .navigationTitle("")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
-                        LibraryLargeTitle()
+                        LibraryAppHeader()
                         libraryToolbar
                     }
                     .toolbarBackground(.regularMaterial, for: .navigationBar)
@@ -2990,6 +2730,8 @@ struct LibraryView: View {
             // First-run setup opens once on a new install.
             onboarding.presentIfNeeded()
             networkChecker.checkOnceOnLaunch()
+            if let destination = AppMenuContext.shared.takeDestination() { navigateFromMenu(destination) }
+            updateMenuContext()
         }
         .onChange(of: proxySettings.enabled) { _, _ in
             networkChecker.check()
@@ -3003,6 +2745,17 @@ struct LibraryView: View {
         // on either tab (start() does nothing while liquid metal is off).
         .onAppear { GlassSkin.shared.start() }
         .onDisappear { GlassSkin.shared.stop() }
+        .onReceive(NotificationCenter.default.publisher(for: .appMenuNavigate)) { notice in
+            if let destination = notice.object as? String {
+                _ = AppMenuContext.shared.takeDestination()
+                navigateFromMenu(destination)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .appMenuToggleSidebar)) { _ in
+            guard tab == 1 else { return }
+            if horizontalSizeClass == .compact { settingsCompactColumn = .sidebar }
+            else { settingsColumns = settingsColumns == .detailOnly ? .all : .detailOnly }
+        }
         .onReceive(controller.commands) { command in
             if selected == nil, !browser, !onboarding.presented, command == "tab" { switchTab(to: 1 - tab) }
         }
@@ -3066,6 +2819,28 @@ struct LibraryView: View {
     private func switchTab(to newTab: Int) {
         guard newTab != tab else { return }
         withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .default) { tab = newTab }
+        updateMenuContext()
+    }
+    private func updateMenuContext() {
+        AppMenuContext.shared.showSettings(tab == 1, category: settingsPage?.rawValue)
+    }
+    private func navigateFromMenu(_ destination: String) {
+        guard model.current == nil, !ideck.running else { return }
+        selected = nil; browser = false; model.showAddGame = false
+        if destination == "library" { switchTab(to: 0); return }
+        switchTab(to: 1)
+        if destination == "allSettings" {
+            settingsSheet = .allSettings
+            return
+        }
+        if let page = LibrarySettingsPage(rawValue: destination) {
+            settingsSearch = ""
+            settingsPage = page
+        }
+        settingsPath = NavigationPath()
+        settingsColumns = .all
+        settingsCompactColumn = .detail
+        updateMenuContext()
     }
     private var settingsQuery: String {
         settingsSearch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3084,9 +2859,9 @@ struct LibraryView: View {
             settingsMenu
                 .navigationTitle("")
                 .navigationBarTitleDisplayMode(.inline)
-                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
+                .navigationSplitViewColumnWidth(min: 320, ideal: 340, max: 380)
                 .toolbar {
-                    LibraryLargeTitle()
+                    LibraryAppHeader()
                     settingsToolbar
                 }
         } detail: {
@@ -3100,9 +2875,24 @@ struct LibraryView: View {
                                            description: Text("Choose a settings category in the sidebar."))
                 }
             }
+            .toolbar {
+                if horizontalSizeClass == .regular {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            settingsColumns = settingsColumns == .detailOnly ? .all : .detailOnly
+                        } label: {
+                            Label("Toggle Sidebar", systemImage: "sidebar.left")
+                        }
+                    }
+                }
+            }
         }
         .navigationSplitViewStyle(.balanced)
-        .onChange(of: settingsPage) { _, _ in settingsPath = NavigationPath() }
+        .toolbar(removing: .sidebarToggle)
+        .onChange(of: settingsPage) { _, _ in
+            settingsPath = NavigationPath()
+            updateMenuContext()
+        }
         .alert("Restart Madeira", isPresented: $restartNotice) {
             Button("OK", role: .cancel) {}
         } message: {
