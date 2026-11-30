@@ -1437,8 +1437,9 @@ enum LibraryRendererBadge {
     }
 }
 
-/// Both tabs use the same leading toolbar item and system insets. Sidebar controls
-/// stay in the detail column so they never displace the app identity.
+/// Both tabs use one indivisible toolbar item with its intrinsic width. Allowing
+/// horizontal compression here can collapse the title and spread its rows outside
+/// the navigation bar when iPadOS merges the tab bar and toolbar.
 struct LibraryAppHeader: ToolbarContent {
     var body: some ToolbarContent {
         if #available(iOS 26.0, *) {
@@ -1456,9 +1457,11 @@ private struct LibraryAppIdentity: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Text(IDeckState.enabled ? "iDeck" : "Madeira")
                     .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("app-identity-title")
                 Button {
                     jitState.refresh()
                     showingJITStatus.toggle()
@@ -1487,9 +1490,11 @@ private struct LibraryAppIdentity: View {
             }
             Text(LibraryBuildIdentity.current)
                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                .lineLimit(1).minimumScaleFactor(0.7)
+                .lineLimit(1)
+                .accessibilityIdentifier("app-identity-build")
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .fixedSize()
+        .accessibilityIdentifier("app-identity")
     }
 }
 
@@ -2860,35 +2865,41 @@ struct LibraryView: View {
                 .navigationTitle("")
                 .navigationBarTitleDisplayMode(.inline)
                 .navigationSplitViewColumnWidth(min: 320, ideal: 340, max: 380)
+                .toolbar(removing: .sidebarToggle)
                 .toolbar {
                     LibraryAppHeader()
                     settingsToolbar
                 }
         } detail: {
             NavigationStack(path: $settingsPath) {
-                if matchingSettingsPages.isEmpty {
-                    ContentUnavailableView.search(text: settingsQuery)
-                } else if let settingsPage {
-                    settingsDetail(settingsPage)
-                } else {
-                    ContentUnavailableView("Select a Category", systemImage: "gearshape",
-                                           description: Text("Choose a settings category in the sidebar."))
+                Group {
+                    if matchingSettingsPages.isEmpty {
+                        ContentUnavailableView.search(text: settingsQuery)
+                    } else if let settingsPage {
+                        settingsDetail(settingsPage)
+                    } else {
+                        ContentUnavailableView("Select a Category", systemImage: "gearshape",
+                                               description: Text("Choose a settings category in the sidebar."))
+                    }
                 }
-            }
-            .toolbar {
-                if horizontalSizeClass == .regular {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            settingsColumns = settingsColumns == .detailOnly ? .all : .detailOnly
-                        } label: {
-                            Label("Toggle Sidebar", systemImage: "sidebar.left")
+                // Apply this inside the detail stack, where the split view
+                // installs its default item, rather than on the outer container.
+                .toolbar(removing: .sidebarToggle)
+                .toolbar {
+                    if horizontalSizeClass == .regular {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button {
+                                settingsColumns = settingsColumns == .detailOnly ? .all : .detailOnly
+                            } label: {
+                                Label("Toggle Sidebar", systemImage: "sidebar.left")
+                            }
+                            .accessibilityIdentifier("settings-sidebar-toggle")
                         }
                     }
                 }
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .toolbar(removing: .sidebarToggle)
         .onChange(of: settingsPage) { _, _ in
             settingsPath = NavigationPath()
             updateMenuContext()

@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Madeira Converter Exception: see LICENSE-EXCEPTION.md
+"""Render the production navigation/header on iPad and check their actual frames."""
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / 'output/ui-layout'
+OUT.mkdir(parents=True, exist_ok=True)
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def block(source, marker):
+    start = source.index(marker)
+    opening = source.index('{', start)
+    depth = 1
+    for index in range(opening + 1, len(source)):
+        depth += (source[index] == '{') - (source[index] == '}')
+        if depth == 0:
+            return source[start:index + 1]
+    raise AssertionError(marker)
+
+
+def fixture(source):
+    header = source[source.index('struct LibraryAppHeader:'):source.index('/// Whether JIT is available')]
+    for identifier in ['app-identity-title', 'app-identity-build', 'app-identity']:
+        marker = f'.accessibilityIdentifier("{identifier}")'
+        header = header.replace(marker, marker + f'.background(Measure(id: "{identifier}"))')
+    external = (ROOT / 'app/Madeira/ExternalStorageUI.swift').read_text(encoding='utf-8')
+    types = header + '\n' + block(external, 'struct ExternalStorageIndicator: View')
+    types += '\n' + block(source, 'private enum LibrarySettingsPage:')
+    tabs = block(source, 'TabView(selection:')
+    navigation = block(source, '@ToolbarContentBuilder private var libraryToolbar:')
+    navigation += '\n' + block(source, '@ToolbarContentBuilder private var settingsToolbar:')
+    start = source.index('    private var settings: some View')
+    end = source.index('        .onChange(of: settingsPage)', start)
+    navigation += '\n' + source[start:end] + '\n    }\n'
+    start = source.index('    private var settingsMenu: some View')
+    end = source.index('        .onChange(of: settingsSearch)', start)
+    navigation += '\n' + source[start:end] + '\n    }\n'
+    template = (ROOT / 'tests/ui/LibraryLayoutFixture.swift').read_text(encoding='utf-8')
+    return template.replace('// PRODUCTION_TYPES', types).replace('// PRODUCTION_TABS', tabs) \
+        .replace('// PRODUCTION_NAVIGATION', navigation)
+
+
+def check(report, name):
+    frames = report['frames']
+    header = frames['app-identity']
+    title = frames['app-identity-title']
+    build = frames['app-identity-build']
+    assert title['width'] >= 40, (name, 'title collapsed', title)
+    assert build['width'] >= 100, (name, 'build collapsed', build)
+    assert header['height'] < 90, (name, 'header escaped toolbar height', header)
+    for label, rect in [('title', title), ('build', build), ('header', header)]:
+        assert rect['x'] >= 0 and rect['y'] >= report['safeTop'] - 1, (name, label, 'under status bar', rect)
+        assert rect['x'] + rect['width'] <= report['window']['width'], (name, label, 'outside window', rect)
+        assert rect['y'] >= header['y'] - 1, (name, label, 'above header', rect, header)
+        assert rect['y'] + rect['height'] <= header['y'] + header['height'] + 1, (name, label, 'below header', rect, header)
+    assert title['y'] + title['height'] <= build['y'] + 1, (name, 'title and build overlap', frames)
+    assert any(header['y'] >= bar['y'] - 1 and
+               header['y'] + header['height'] <= bar['y'] + bar['height'] + 1
+               for bar in report['navigationBars']), (name, 'header is outside navigation bars', report)
+
+
+source = (ROOT / 'app/Madeira/Library.swift').read_text(encoding='utf-8')
+swift = OUT / 'Fixture.swift'
+swift.write_text(fixture(source), encoding='utf-8')
+app = OUT / 'LibraryLayoutSmoke.app'
+app.mkdir(exist_ok=True)
+bundle = 'org.ideck.tests.library-layout'
+info = dict(CFBundleIdentifier=bundle, CFBundleExecutable='LibraryLayoutSmoke', CFBundleName='iDeck',
+            CFBundlePackageType='APPL', CFBundleVersion='311', CFBundleShortVersionString='1.0',
+            IDeckSourceCommit=os.environ.get('GITHUB_SHA', 'abcdef0123456789'),
+            MinimumOSVersion='17.0', UIDeviceFamily=[1, 2], UILaunchScreen={},
+            UIApplicationSceneManifest={'UIApplicationSupportsMultipleScenes': False},
+            UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait', 'UIInterfaceOrientationLandscapeLeft',
+                                              'UIInterfaceOrientationLandscapeRight'])
+(app / 'Info.plist').write_bytes(plistlib.dumps(info))
+sdk = output('xcrun', '--sdk', 'iphonesimulator', '--show-sdk-path')
+run('xcrun', '--sdk', 'iphonesimulator', 'swiftc', '-parse-as-library', '-sdk', sdk,
+    '-target', 'arm64-apple-ios17.0-simulator', '-module-cache-path', str(OUT / 'module-cache'),
+    str(swift), '-o', str(app / 'LibraryLayoutSmoke'))
+run('codesign', '--force', '--sign', '-', str(app))
+runtimes = json.loads(output('xcrun', 'simctl', 'list', 'runtimes', '--json'))['runtimes']
+runtime = next(item['identifier'] for item in reversed(runtimes) if item.get('isAvailable') and item['name'].startswith('iOS'))
+types = json.loads(output('xcrun', 'simctl', 'list', 'devicetypes', '--json'))['devicetypes']
+device_type = next(item['identifier'] for item in reversed(types) if 'iPad Pro 11-inch' in item['name'] or 'iPad Pro (11-inch)' in item['name'])
+device = output('xcrun', 'simctl', 'create', 'iDeck UI Layout', device_type, runtime)
+try:
+    run('xcrun', 'simctl', 'boot', device)
+    run('xcrun', 'simctl', 'bootstatus', device, '-b')
+    run('xcrun', 'simctl', 'status_bar', device, 'override', '--time', '12:10', '--batteryState', 'charged', '--batteryLevel', '100')
+    run('xcrun', 'simctl', 'install', device, str(app))
+    reports = {}
+    for name, flags in [('library', []), ('settings', ['--settings']),
+                        ('settings-round-trip', ['--settings', '--round-trip']),
+                        ('settings-portrait', ['--settings', '--portrait'])]:
+        subprocess.run(['xcrun', 'simctl', 'terminate', device, bundle], capture_output=True)
+        container = Path(output('xcrun', 'simctl', 'get_app_container', device, bundle, 'data'))
+        report_path = container / 'Documents/layout.json'
+        report_path.unlink(missing_ok=True)
+        run('xcrun', 'simctl', 'launch', device, bundle, *flags)
+        for _ in range(60):
+            if report_path.exists():
+                break
+            time.sleep(1)
+        assert report_path.exists(), f'{name}: no layout report from simulator'
+        report = json.loads(report_path.read_text())
+        reports[name] = report
+        shutil.copyfile(report_path, OUT / f'{name}.json')
+        run('xcrun', 'simctl', 'io', device, 'screenshot', str(OUT / f'{name}.png'))
+    for name, report in reports.items():
+        check(report, name)
+    library = reports['library']['frames']['app-identity']
+    for name in ['settings', 'settings-round-trip']:
+        header = reports[name]['frames']['app-identity']
+        assert abs(header['x'] - library['x']) <= 4, (name, 'header horizontal jump', library, header)
+        assert abs(header['y'] - library['y']) <= 4, (name, 'header vertical jump', library, header)
+    print('PASS: iPad title/build frames, toolbar containment, matching tab positions, sidebar and tab round trip, portrait')
+finally:
+    subprocess.run(['xcrun', 'simctl', 'shutdown', device], capture_output=True)
+    subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True)
