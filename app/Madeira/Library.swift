@@ -1452,6 +1452,7 @@ struct LibraryAppHeader: ToolbarContent {
 }
 
 private struct LibraryAppIdentity: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject private var jitState = LibraryJITState.shared
     @State private var showingJITStatus = false
 
@@ -1493,6 +1494,8 @@ private struct LibraryAppIdentity: View {
                 .lineLimit(1)
                 .accessibilityIdentifier("app-identity-build")
         }
+        // Keep the title and build label clear of the iPad window's rounded edge.
+        .padding(.leading, horizontalSizeClass == .regular ? 12 : 0)
         .fixedSize()
         .accessibilityIdentifier("app-identity")
     }

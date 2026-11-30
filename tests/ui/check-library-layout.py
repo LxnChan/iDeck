@@ -66,6 +66,7 @@ def check(report, name):
     build = frames['app-identity-build']
     assert title['width'] >= 40, (name, 'title collapsed', title)
     assert build['width'] >= 100, (name, 'build collapsed', build)
+    assert title['x'] >= 24 and build['x'] >= 24, (name, 'identity too close to window edge', title, build)
     assert header['height'] < 90, (name, 'header escaped toolbar height', header)
     for label, rect in [('title', title), ('build', build), ('header', header)]:
         assert rect['x'] >= 0 and rect['y'] >= report['safeTop'] - 1, (name, label, 'under status bar', rect)
