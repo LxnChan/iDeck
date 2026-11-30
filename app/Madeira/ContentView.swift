@@ -1596,6 +1596,9 @@ struct ContentView: View {
         // now or, from a cold start, once the library is up.
         .onReceive(ShortcutRouter.shared.$pendingExe) { _ in launchPendingShortcut() }
         .onChange(of: library.enabled) { _, _ in launchPendingShortcut() }
+        .onChange(of: ideckAdvanced) { _, advanced in
+            if !advanced { AppMenuContext.shared.showSettings(false) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .appMenuNavigate)) { _ in
             guard library.current == nil, !ideck.running else { return }
             ideckAdvanced = true
