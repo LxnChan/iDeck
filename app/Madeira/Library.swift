@@ -68,19 +68,10 @@ enum DeviceLoadDiagnostics {
     }
 }
 
-/// Which build is installed, shown in light grey in the developer interface, and
-/// logged once at start ([build]). A build that
-/// writes `MadeiraBuild` into Info.plist (a round tag and build time) shows that;
-/// other builds show the bundle version. MADEIRA_BUILD_LABEL=0 hides the label
-/// (the log line stays).
+/// The installed build number, shared with the library and About.
+/// MADEIRA_BUILD_LABEL=0 hides the developer label; the startup log stays.
 enum BuildStamp {
-    static let text: String = {
-        let info = Bundle.main.infoDictionary ?? [:]
-        if let stamp = info["MadeiraBuild"] as? String, !stamp.isEmpty { return stamp }
-        let version = info["CFBundleShortVersionString"] as? String ?? "?"
-        let build = info["CFBundleVersion"] as? String ?? "?"
-        return "v\(version) (\(build))"
-    }()
+    static var text: String { LibraryBuildIdentity.current }
     static let visible = MadeiraConfig.flag("MADEIRA_BUILD_LABEL")
 }
 
@@ -1463,13 +1454,8 @@ struct LibraryLargeTitle: ToolbarContent {
 /// Build identity comes from the installed bundle, never a source-code SHA literal.
 enum LibraryBuildIdentity {
     static func label(_ info: [String: Any]) -> String {
-        let version = info["CFBundleShortVersionString"] as? String ?? "unknown"
         let build = info["CFBundleVersion"] as? String ?? "unknown"
-        let commit = info["IDeckSourceCommit"] as? String ?? ""
-        let valid = (7...40).contains(commit.count) && commit.utf8.allSatisfy {
-            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
-        }
-        return "v\(version) (\(build)) · \(valid ? String(commit.prefix(7)).lowercased() : "local")"
+        return "Build \(build)"
     }
     static var current: String { label(Bundle.main.infoDictionary ?? [:]) }
 }
@@ -1518,7 +1504,7 @@ struct LibraryTitleText: View {
             Text(LibraryBuildIdentity.current)
                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                 .lineLimit(1).minimumScaleFactor(0.7)
-                .accessibilityLabel("Version \(LibraryBuildIdentity.current)")
+                .accessibilityLabel(LibraryBuildIdentity.current)
         }
         .fixedSize()
         .offset(x: alignment.shift)
@@ -2839,6 +2825,7 @@ struct LibraryView: View {
     @ObservedObject private var model = LibraryModel.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject private var liquidMetal = LiquidMetalSetting.shared
     var play: (LibraryEntry) -> Void
     var enableJIT: () -> Void
@@ -2863,7 +2850,10 @@ struct LibraryView: View {
     @State private var search = ""
     /// The Settings tab's own search text, kept apart from the library's.
     @State private var settingsSearch = ""
-    @State private var settingsPage: LibrarySettingsPage = .runtime
+    @State private var settingsPage: LibrarySettingsPage? = .runtime
+    @State private var settingsColumns: NavigationSplitViewVisibility = .all
+    @State private var settingsCompactColumn: NavigationSplitViewColumn = .sidebar
+    @State private var settingsPath = NavigationPath()
     @State private var focused: UUID?
     @ObservedObject private var controller = LibraryController.shared
     @ObservedObject private var input = InputSettings.shared
@@ -2934,45 +2924,37 @@ struct LibraryView: View {
         // glass selection slides between the tabs and follows a drag. Icons only; the
         // names stay for VoiceOver.
         TabView(selection: Binding(get: { tab }, set: { switchTab(to: $0) })) {
-            library
-                .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
-                .tabItem { Image(systemName: "square.grid.2x2.fill").accessibilityLabel("Library") }
-                .tag(0)
+            NavigationStack {
+                library
+                    .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+                    .background(LibraryNavSearch(text: $search, placeholder: "Search your library")
+                        .frame(width: 0, height: 0))
+                    .navigationTitle("")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        LibraryLargeTitle()
+                        libraryToolbar
+                    }
+                    .toolbarBackground(.regularMaterial, for: .navigationBar)
+                    .toolbarBackground({
+                        #if compiler(>=6.2)
+                        if #available(iOS 26.0, *) { return Visibility.automatic }
+                        #endif
+                        return Visibility.visible
+                    }(), for: .navigationBar)
+            }
+            .tabItem { Image(systemName: "square.grid.2x2.fill").accessibilityLabel("Library") }
+            .tag(0)
             settings
                 .tabItem { Image(systemName: "gearshape.fill").accessibilityLabel("Settings") }
                 .tag(1)
         }
-        // Settings keeps its search in the menu column.
-        .background {
-            if tab == 0 {
-                LibraryNavSearch(text: $search, placeholder: "Search your library")
-                    .frame(width: 0, height: 0)
-            }
-        }
-        // Each tab is hosted by the tab bar controller, so a toolbar set inside a tab
-        // would not reach the navigation bar: the library's lives here.
-        // The title is a large leading toolbar item, level with the library's
-        // buttons like an App Store tab title; the bar's centred one is cleared.
-        // The trailing glass group changes with the tab (switchTab animates it),
-        // which iOS 26 draws as a Liquid Glass morph between the two.
-        .navigationTitle("")
         .safeAreaInset(edge: .bottom) {
             if controller.connected {
                 Label("\(controller.name) · A Select · B Back · LB/RB Tabs", systemImage: "gamecontroller.fill")
                     .font(.caption).padding(8).frame(maxWidth: .infinity).background(.ultraThinMaterial)
             }
         }
-        .toolbar {
-            LibraryLargeTitle()
-            if tab == 0 { libraryToolbar } else { settingsToolbar }
-        }
-        .toolbarBackground(.regularMaterial, for: .navigationBar)
-        .toolbarBackground({
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *) { return Visibility.automatic }
-            #endif
-            return Visibility.visible
-        }(), for: .navigationBar)
         // On the tab view, not inside one tab's page: an alert attached to the Library
         // page cannot present while Settings is showing, so an error raised there (its
         // Enable JIT, for one) waited until the Library tab came back.
@@ -3097,28 +3079,30 @@ struct LibraryView: View {
         }
     }
     private var settings: some View {
-        GeometryReader { viewport in
-            if viewport.size.width >= 700 {
-                HStack(spacing: 0) {
-                    settingsMenu(wide: true)
-                        .frame(width: min(360, max(300, viewport.size.width * 0.29)))
-                    Divider()
-                    NavigationStack {
-                        if matchingSettingsPages.isEmpty {
-                            ContentUnavailableView.search(text: settingsQuery)
-                        } else {
-                            settingsDetail(settingsPage)
-                        }
-                    }
-                    // Each menu destination owns its navigation history.
-                    .id(settingsPage)
-                    .frame(maxWidth: .infinity)
+        // Native columns provide sidebar visibility, selection, and compact navigation.
+        NavigationSplitView(columnVisibility: $settingsColumns, preferredCompactColumn: $settingsCompactColumn) {
+            settingsMenu
+                .navigationTitle("")
+                .navigationBarTitleDisplayMode(.inline)
+                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
+                .toolbar {
+                    LibraryLargeTitle()
+                    settingsToolbar
                 }
-            } else {
-                settingsMenu(wide: false)
+        } detail: {
+            NavigationStack(path: $settingsPath) {
+                if matchingSettingsPages.isEmpty {
+                    ContentUnavailableView.search(text: settingsQuery)
+                } else if let settingsPage {
+                    settingsDetail(settingsPage)
+                } else {
+                    ContentUnavailableView("Select a Category", systemImage: "gearshape",
+                                           description: Text("Choose a settings category in the sidebar."))
+                }
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .navigationSplitViewStyle(.balanced)
+        .onChange(of: settingsPage) { _, _ in settingsPath = NavigationPath() }
         .alert("Restart Madeira", isPresented: $restartNotice) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -3133,74 +3117,37 @@ struct LibraryView: View {
             }
         }
     }
-    private func settingsMenu(wide: Bool) -> some View {
-        List {
+    private var settingsMenu: some View {
+        List(selection: $settingsPage) {
             if matchingSettingsPages.contains(.steam) {
                 Section {
-                    settingsMenuItem(.steam, wide: wide) { SteamSettingsAccountRow() }
+                    NavigationLink(value: LibrarySettingsPage.steam) { SteamSettingsAccountRow() }
                 }
             }
             Section {
                 ForEach(matchingSettingsPages.filter { $0 != .steam }) { page in
-                    settingsMenuItem(page, wide: wide) {
+                    NavigationLink(value: page) {
                         Label {
                             Text(page.title)
                         } icon: {
                             Image(systemName: page.symbol)
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.white)
-                                .frame(width: 30, height: 30)
-                                .background(page.color, in: RoundedRectangle(cornerRadius: 7))
+                                .foregroundStyle(page.color)
                         }
-                        .padding(.vertical, 4)
                     }
                 }
             }
             if matchingSettingsPages.isEmpty {
                 ContentUnavailableView.search(text: settingsQuery)
-                    .listRowBackground(Color.clear)
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("Settings").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search settings", text: $settingsSearch)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .submitLabel(.search)
-                    if !settingsSearch.isEmpty {
-                        Button { settingsSearch = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }
-                        .accessibilityLabel("Clear search")
-                    }
-                }
-                .padding(10)
-                .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
-            }
-            .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 8)
-            .background(Color(uiColor: .systemGroupedBackground))
-        }
+        .listStyle(.sidebar)
+        .searchable(text: $settingsSearch, placement: .sidebar, prompt: "Search settings")
         .onChange(of: settingsSearch) { _, _ in
-            if !matchingSettingsPages.contains(settingsPage), let first = matchingSettingsPages.first {
-                settingsPage = first
+            // Filtering the compact menu keeps the keyboard and menu visible.
+            if horizontalSizeClass == .regular,
+               settingsPage.map({ !matchingSettingsPages.contains($0) }) ?? true {
+                settingsPage = matchingSettingsPages.first
             }
-        }
-    }
-    @ViewBuilder private func settingsMenuItem<Content: View>(_ page: LibrarySettingsPage, wide: Bool,
-                                                             @ViewBuilder content: () -> Content) -> some View {
-        if wide {
-            Button { settingsPage = page } label: {
-                content().frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .listRowBackground(settingsPage == page ? Color.accentColor.opacity(0.14) : Color(uiColor: .secondarySystemGroupedBackground))
-            .accessibilityAddTraits(settingsPage == page ? [.isSelected] : [])
-        } else {
-            NavigationLink { settingsDetail(page) } label: { content() }
         }
     }
     private func settingsDetail(_ page: LibrarySettingsPage) -> some View {
@@ -3245,7 +3192,7 @@ struct LibraryView: View {
                 diagnosticSettings
             case .about:
                 Section("iDeck") {
-                    LabeledContent("Version", value: LibraryBuildIdentity.current)
+                    Text(LibraryBuildIdentity.current)
                     Text("Run Windows Steam and compatible PC games locally on iOS and iPadOS, powered by Madeira, Wine, FEX-Emu, and DXMT.")
                         .foregroundStyle(.secondary)
                     Link("Project on GitHub", destination: URL(string: "https://github.com/LxnChan/iDeck")!)

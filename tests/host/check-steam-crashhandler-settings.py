@@ -131,16 +131,12 @@ int main(void) {
 identity = library[library.index('enum LibraryBuildIdentity {'):library.index('\n/// Two compact lines')]
 profile = library[library.index('private struct SteamSettingsProfile {'):library.index('private struct SteamSettingsAccountRow:')]
 swift_test = r'''
-let full = "ABCDEF0" + String(repeating: "1", count: 33)
 assert(LibraryBuildIdentity.label(["CFBundleShortVersionString": "0.1.3", "CFBundleVersion": "237",
-    "IDeckSourceCommit": full]) == "v0.1.3 (237) · abcdef0")
-assert(LibraryBuildIdentity.label([:]) == "vunknown (unknown) · local")
-for bad in ["", "123456", "ggggggg", full + "a", " abcdef0", "abcdef0\n"] {
-    assert(LibraryBuildIdentity.label(["IDeckSourceCommit": bad]).hasSuffix(" · local"))
-}
-assert(LibraryBuildIdentity.label(["IDeckSourceCommit": "123abcd"]).hasSuffix(" · 123abcd"))
-assert(LibraryBuildIdentity.label(["CFBundleVersion": 237, "IDeckSourceCommit": false]).hasSuffix("(unknown) · local"))
-print("PASS: installed version/build/commit identity, invalid metadata and local fallback")
+    "IDeckSourceCommit": "abcdef0"]) == "Build 237")
+assert(LibraryBuildIdentity.label([:]) == "Build unknown")
+assert(LibraryBuildIdentity.label(["CFBundleVersion": "301", "MadeiraBuild": "old diagnostic label"]) == "Build 301")
+assert(LibraryBuildIdentity.label(["CFBundleVersion": 237]) == "Build unknown")
+print("PASS: unified installed build label and missing metadata fallback")
 
 func token(_ claims: String) -> String {
     let payload = Data(claims.utf8).base64EncodedString()

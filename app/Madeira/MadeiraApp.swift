@@ -163,11 +163,9 @@ final class MadeiraAppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     @objc func handleMenuAbout(_ sender: Any?) {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         let appName = Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String ?? (IDeckState.enabled ? "iDeck" : "Madeira")
         let alert = UIAlertController(
-            title: "\(appName) v\(version) (\(build))",
+            title: "\(appName) · \(LibraryBuildIdentity.current)",
             message: "PC gaming and Windows compatibility layer for iPadOS / iOS powered by FEX-Emu, Wine, and Metal graphics translation.\n\nCreated by Will Faust, with contributions by Nick, Jfishin, Jesse, Dan Perks, bahacan16, spitefulowl, meshoklv, TheHadesc, and the open-source community.",
             preferredStyle: .alert
         )

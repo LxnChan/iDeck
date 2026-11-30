@@ -1397,211 +1397,208 @@ struct ContentView: View {
     }
 
     var body: some View {
-        /* ml658: was NavigationView, which is deprecated and — the reason this
-         * matters — defaults to a SPLIT VIEW on iPad. TARGETED_DEVICE_FAMILY is
-         * "1,2", so iPad is a shipping target, and the whole UI was being forced
-         * into a sidebar/detail arrangement it was never laid out for.
-         * NavigationStack is single-column on every device. Safe here: there are
-         * no NavigationLinks anywhere in the app, so nothing depended on the
-         * two-column selection behaviour. */
-        NavigationStack {
-            Group {
-                if IDeckState.enabled && ideck.running {
-                    sessionBody.navigationBarHidden(true)
-                } else if IDeckState.enabled && !ideckAdvanced {
-                    IDeckLauncher(start: { startIDeck() }, account: { startIDeck(accountChooser: true) }, setupJIT: { jitCoordinator.showSetup = true }, enableJIT: { enableJIT() },
-                                  diagnostics: { ideckAdvanced = true })
-                } else if library.enabled && library.current != nil {
-                    sessionBody
-                        .navigationBarHidden(true)
-                } else if library.enabled {
-                    LibraryView(play: { launchLibraryEntry($0) }, enableJIT: enableJIT,
-                                startDock: { startDock($0, compactPool: $1) },
-                                startSteam: { bigPicture in
-                                    ideck.bigPictureMode = bigPicture
-                                    startIDeck()
-                                })
-                } else {
-                    developerBody
-                }
-            }
-            .navigationTitle(IDeckState.enabled ? "iDeck" : "Madeira")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.regularMaterial, for: .navigationBar)
-            // The library keeps a material bar only before iOS 26 (or when built with a pre-iOS 26 SDK).
-            // From iOS 26 with the native SDK, the system draws its soft scroll edge effect instead.
-            .toolbarBackground(library.enabled && !Self.systemScrollEdge ? .visible : .automatic, for: .navigationBar)
-            .steamCompatibilityAlert($library.compatibilityPrompt)
-            .onChange(of: library.compatibilityPrompt != nil) { _, showing in
-                if showing { devSheet = nil }
-            }
-            // Confirmed launch/preflight failures only. Observed child failures
-            // are nonmodal diagnostics in iDeck options, not a global alert.
-            .alert("Steam startup failed", isPresented: Binding(get: { ideck.startupFailure != nil }, set: { if !$0 { ideck.startupFailure = nil } })) {
-                Button("OK", role: .cancel) { ideck.startupFailure = nil }
-            } message: { Text(ideck.startupFailure ?? "") }
-            .alert("Restart Madeira", isPresented: Binding(get: { library.restartNotice != nil },
-                                                            set: { if !$0 { library.restartNotice = nil } })) {
-                Button("Close Madeira") {
-                    LogStore.shared.log("[session-once] closed by the user for a restart")
-                    exit(0)
-                }
-                Button("Later", role: .cancel) { library.restartNotice = nil }
-            } message: { Text(library.restartNotice ?? "") }
-            // CS_DEBUGGED without a debugger (JIT enabled outside Madeira): offer Madeira's own request.
-            .alert("Enable JIT", isPresented: Binding(get: { library.jitNotice != nil },
-                                                      set: { if !$0 { library.jitNotice = nil } })) {
-                Button("Enable JIT") { library.jitNotice = nil; enableJIT() }
-                Button("Later", role: .cancel) { library.jitNotice = nil }
-            } message: { Text(library.jitNotice ?? "") }
-            .sheet(isPresented: $jitCoordinator.showSetup) { JITSetupView() }
-            .sheet(isPresented: $legacyRuntimeSheetPresented, onDismiss: { legacyRuntimes.dismissed() }) { LegacyRuntimeSheet() }
-            .onChange(of: legacyRuntimes.presented) { _, showing in
-                if showing {
-                    devSheet = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                        if legacyRuntimes.presented { legacyRuntimeSheetPresented = true }
-                    }
-                } else { legacyRuntimeSheetPresented = false }
-            }
-            .sheet(isPresented: Binding(get: { cloudSheetPresented },
-                                       set: { if !$0 { finishCloudLaunch(launch: false) } }),
-                   onDismiss: cloudDismissed) {
-                SteamCloudLaunchSheet(
-                    retry: { if let notice = library.cloudNotice { cloudWait(notice.appID) } },
-                    skip: { finishCloudLaunch(launch: true) },
-                    cancel: { finishCloudLaunch(launch: false) },
-                    choose: {
-                        let appID = library.cloudNotice?.appID
-                        finishCloudLaunch(launch: false)
-                        cloudAfterDismiss = {
-                            library.showDetail = library.entries.first { $0.steamAppID == appID }?.id
-                        }
-                    })
-                    .onAppear {
-                        if let notice = library.cloudNotice, notice.kind == .syncing { cloudWait(notice.appID) }
-                    }
-            }
-            .onChange(of: library.cloudNotice != nil) { _, showing in
-                if showing {
-                    devSheet = nil
-                    // The game details/settings sheet closes first, as it does
-                    // when opening a downloaded game's details from its sheet.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                        if library.cloudNotice != nil { cloudSheetPresented = true }
-                    }
-                } else {
-                    cloudSheetPresented = false
-                }
-            }
-            // Stop the optional directory warmup for every game/Steam session.
-            .onChange(of: library.current != nil || ideck.running, initial: true) { _, active in
-                SteamCMDirectoryWarmup.shared.sessionChanged(active: active)
-            }
-            // The full-screen Steam session has no visible log list. Keep raw
-            // capture, but avoid parsing every guest debug line and publishing
-            // SwiftUI list updates behind the Steam/game display.
-            .onChange(of: ideck.running, initial: true) { _, running in
-                if IDeckState.enabled {
-                    logStore.setDisplayActive(!running)
-                    logStore.log("[steam-ui-render] log-list-hidden=\(running ? 1 : 0); raw capture retained")
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                library.refreshFlag()
-                if IDeckState.enabled {
-                    LibraryController.shared.configure(enabled: true, ownsInput: !ideck.running || ideck.menu)
-                } else {
-                    if library.enabled && library.current == nil { MetalHostView.shared.isHidden = true }
-                }
-            }
-            .onAppear {
-                library.refreshFlag()
-                jit_install_trap_handler()
-                entitlements = EntitlementStatus.check()
-                logEntitlementStatus()
-                logStore.log("[build] \(BuildStamp.text)")
-                DeviceDiagnostics.logStartup()
-                DockOffline.begin()
-                FrontendChoice.logStartup()
-                DeviceLoadDiagnostics.start()
-                // Madeira Dock: an unconsumed sign-in transfer from an earlier run goes.
-                if wine_process_is_running() == 0 { MadeiraDock.cleanup() }
-                // madeira-bcd: the Dock's Reset sets the VC++ markers back to a new prefix's
-                // values, read from the bundled prefix template (DockReset.swift).
-                DockReset.baselineProvider = { DockReset.templateRegistry { madeira_extract_prefix_tgz($0, $1) } }
-                // Explicit developer arguments only; ordinary launch starts nothing.
-                // Reuse the normal paired JIT flow for controlled remote tests.
-                if SteamUIExperiment.enabled && ProcessInfo.processInfo.arguments.contains("madeira-steam-client-restore") {
-                    automaticProbeRequested = true
-                    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-                    let bundleID = Bundle.main.bundleIdentifier
-                    logStore.log("[steam-ui] restoring official client public files; preserving account/game data")
-                    Task.detached {
-                        do {
-                            _ = try SteamUIExperiment.restorePinnedX86(source: docs.appendingPathComponent("Steam32OfficialRepair"), prefix: docs.appendingPathComponent("wine"), flag: "1", bundleID: bundleID)
-                            await MainActor.run {
-                                logStore.log("[steam-ui] restored official pinned x86 client; public-file rollback retained; account/game data preserved")
-                                // Large file restoration can fragment the JIT address window.
-                                // Start Steam only after reopening in a fresh app process.
-                                ideck.refresh()
-                                logStore.log("[steam-ui] client restore complete; reopen iDeck before starting Steam")
-                            }
-                        } catch {
-                            await MainActor.run { logStore.log("[steam-ui] client restore refused or failed: \(error.localizedDescription)", level: .error) }
+        // The library owns a navigation container in each tab, including its settings split view.
+        Group {
+            if library.enabled && library.current == nil && !(IDeckState.enabled && (ideck.running || !ideckAdvanced)) {
+                LibraryView(play: { launchLibraryEntry($0) }, enableJIT: enableJIT,
+                            startDock: { startDock($0, compactPool: $1) },
+                            startSteam: { bigPicture in
+                                ideck.bigPictureMode = bigPicture
+                                startIDeck()
+                            })
+            } else {
+                NavigationStack {
+                    Group {
+                        if IDeckState.enabled && ideck.running {
+                            sessionBody.navigationBarHidden(true)
+                        } else if IDeckState.enabled && !ideckAdvanced {
+                            IDeckLauncher(start: { startIDeck() }, account: { startIDeck(accountChooser: true) }, setupJIT: { jitCoordinator.showSetup = true }, enableJIT: { enableJIT() },
+                                          diagnostics: { ideckAdvanced = true })
+                        } else if library.enabled && library.current != nil {
+                            sessionBody
+                                .navigationBarHidden(true)
+                        } else {
+                            developerBody
                         }
                     }
-                }
-                let automaticATL = ProcessInfo.processInfo.arguments.contains("madeira-atlthunk-diagnostics")
-                let automaticCEF64Component = ProcessInfo.processInfo.arguments.contains("madeira-cef64-component-diagnostics")
-                let automaticPlatform = ProcessInfo.processInfo.arguments.contains("madeira-platform-diagnostics")
-                let automaticSwiftshader = ProcessInfo.processInfo.arguments.contains("madeira-swiftshader-diagnostics")
-                let automaticKeyedEvent = ProcessInfo.processInfo.arguments.contains("madeira-keyed-event-diagnostics")
-                let automaticX86CEF = ProcessInfo.processInfo.arguments.contains("madeira-x86-cef-diagnostics")
-                let automaticNativeVM = ProcessInfo.processInfo.arguments.contains("madeira-native-vm-diagnostics")
-                let automaticReservation = ProcessInfo.processInfo.arguments.contains("madeira-reservation-diagnostics")
-                let automaticFLS = ProcessInfo.processInfo.arguments.contains("madeira-fls-diagnostics")
-                let automaticLoginFirst = ProcessInfo.processInfo.arguments.contains("madeira-steam-login-desktop-experiment")
-                let automaticRatatan = ProcessInfo.processInfo.arguments.contains("madeira-ratatan-thread-experiment")
-                let automatic64 = SteamUIExperiment.steam64
-                let automaticBigPicture = ProcessInfo.processInfo.arguments.contains("madeira-steam64-big-picture-experiment") || automaticRatatan || ProcessInfo.processInfo.arguments.contains("madeira-steam-big-picture-x86-experiment")
-                let automaticX86Client = !automatic64 && (automaticLoginFirst || automaticBigPicture || ProcessInfo.processInfo.arguments.contains("madeira-steam-ui-x86-experiment"))
-                let automaticSteamUI = automatic64 || automaticX86Client || ProcessInfo.processInfo.arguments.contains("madeira-steam-ui-experiment")
-                if IDeckState.enabled && !automaticATL && !automaticSteamUI && !automaticX86CEF && !automaticNativeVM && !automaticReservation && !automaticFLS {
-                    ideck.refresh()
-                    if IDeckRules.shouldAutoStart(setup: ideck.setupDone, ready: ideck.ready,
-                        automatic: ideck.autoStart, arguments: ProcessInfo.processInfo.arguments) && !automaticProbeRequested && !ideckAdvanced {
-                        automaticProbeRequested = true
-                        DispatchQueue.main.async { startIDeck() }
-                    }
-                }
-                if SteamUIExperiment.enabled, !automaticProbeRequested,
-                   automaticATL || automaticPlatform || automaticSwiftshader || automaticKeyedEvent || automaticX86CEF || automaticNativeVM || automaticReservation || automaticSteamUI || automaticFLS || ProcessInfo.processInfo.arguments.contains("madeira-runtime-diagnostics") {
-                    automaticProbeRequested = true
-                    DispatchQueue.main.async {
-                        launchAfterJIT = {
-                            if automaticCEF64Component { startCEF64ComponentProbe() }
-                            else if automaticNativeVM { startSteamUINativeVMProbe() }
-                            else if automaticATL { startSteamUIProbe(atlThunk: true) }
-                            else if automaticSteamUI { startSteamUIExperiment(x86Client: automaticX86Client, bigPicture: automaticBigPicture, loginFirst: automaticLoginFirst, ratatanThreadTest: automaticRatatan) }
-                            else { startSteamUIProbe(fls: automaticFLS, reservation: automaticReservation, x86CEF: automaticX86CEF, keyedEvent: automaticKeyedEvent, swiftshader: automaticSwiftshader, platform: automaticPlatform) }
-                        }
-                        enableJIT()
-                    }
+                    .navigationTitle(IDeckState.enabled ? "iDeck" : "Madeira")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbarBackground(.regularMaterial, for: .navigationBar)
+                    // Use the system scroll edge appearance where the current frontend supports it.
+                    .toolbarBackground(library.enabled && !Self.systemScrollEdge ? .visible : .automatic, for: .navigationBar)
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: SteamSignIn.didChange)) { _ in
-                if !SteamSignIn.isSignedIn { MadeiraDock.cleanup() }
-            }
-            // A Home Screen shortcut (madeira://play?exe=...) starts its library entry,
-            // now or, from a cold start, once the library is up.
-            .onReceive(ShortcutRouter.shared.$pendingExe) { _ in launchPendingShortcut() }
-            .onChange(of: library.enabled) { _, _ in launchPendingShortcut() }
-            .onReceive(NotificationCenter.default.publisher(for: .appMenuAddCustomGame)) { _ in handleMenuAddCustomGame() }
-            .onReceive(NotificationCenter.default.publisher(for: .appMenuLaunchDesktop)) { _ in handleMenuLaunchDesktop() }
-            .onReceive(NotificationCenter.default.publisher(for: .appMenuLaunchSteamDesktop)) { _ in handleMenuLaunchSteamDesktop() }
-            .onReceive(NotificationCenter.default.publisher(for: .appMenuLaunchSteamBigPicture)) { _ in handleMenuLaunchSteamBigPicture() }
         }
+        .steamCompatibilityAlert($library.compatibilityPrompt)
+        .onChange(of: library.compatibilityPrompt != nil) { _, showing in
+            if showing { devSheet = nil }
+        }
+        // Confirmed launch/preflight failures only. Observed child failures
+        // are nonmodal diagnostics in iDeck options, not a global alert.
+        .alert("Steam startup failed", isPresented: Binding(get: { ideck.startupFailure != nil }, set: { if !$0 { ideck.startupFailure = nil } })) {
+            Button("OK", role: .cancel) { ideck.startupFailure = nil }
+        } message: { Text(ideck.startupFailure ?? "") }
+        .alert("Restart Madeira", isPresented: Binding(get: { library.restartNotice != nil },
+                                                        set: { if !$0 { library.restartNotice = nil } })) {
+            Button("Close Madeira") {
+                LogStore.shared.log("[session-once] closed by the user for a restart")
+                exit(0)
+            }
+            Button("Later", role: .cancel) { library.restartNotice = nil }
+        } message: { Text(library.restartNotice ?? "") }
+        // CS_DEBUGGED without a debugger (JIT enabled outside Madeira): offer Madeira's own request.
+        .alert("Enable JIT", isPresented: Binding(get: { library.jitNotice != nil },
+                                                  set: { if !$0 { library.jitNotice = nil } })) {
+            Button("Enable JIT") { library.jitNotice = nil; enableJIT() }
+            Button("Later", role: .cancel) { library.jitNotice = nil }
+        } message: { Text(library.jitNotice ?? "") }
+        .sheet(isPresented: $jitCoordinator.showSetup) { JITSetupView() }
+        .sheet(isPresented: $legacyRuntimeSheetPresented, onDismiss: { legacyRuntimes.dismissed() }) { LegacyRuntimeSheet() }
+        .onChange(of: legacyRuntimes.presented) { _, showing in
+            if showing {
+                devSheet = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    if legacyRuntimes.presented { legacyRuntimeSheetPresented = true }
+                }
+            } else { legacyRuntimeSheetPresented = false }
+        }
+        .sheet(isPresented: Binding(get: { cloudSheetPresented },
+                                   set: { if !$0 { finishCloudLaunch(launch: false) } }),
+               onDismiss: cloudDismissed) {
+            SteamCloudLaunchSheet(
+                retry: { if let notice = library.cloudNotice { cloudWait(notice.appID) } },
+                skip: { finishCloudLaunch(launch: true) },
+                cancel: { finishCloudLaunch(launch: false) },
+                choose: {
+                    let appID = library.cloudNotice?.appID
+                    finishCloudLaunch(launch: false)
+                    cloudAfterDismiss = {
+                        library.showDetail = library.entries.first { $0.steamAppID == appID }?.id
+                    }
+                })
+                .onAppear {
+                    if let notice = library.cloudNotice, notice.kind == .syncing { cloudWait(notice.appID) }
+                }
+        }
+        .onChange(of: library.cloudNotice != nil) { _, showing in
+            if showing {
+                devSheet = nil
+                // The game details/settings sheet closes first, as it does
+                // when opening a downloaded game's details from its sheet.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    if library.cloudNotice != nil { cloudSheetPresented = true }
+                }
+            } else {
+                cloudSheetPresented = false
+            }
+        }
+        // Stop the optional directory warmup for every game/Steam session.
+        .onChange(of: library.current != nil || ideck.running, initial: true) { _, active in
+            SteamCMDirectoryWarmup.shared.sessionChanged(active: active)
+        }
+        // The full-screen Steam session has no visible log list. Keep raw
+        // capture, but avoid parsing every guest debug line and publishing
+        // SwiftUI list updates behind the Steam/game display.
+        .onChange(of: ideck.running, initial: true) { _, running in
+            if IDeckState.enabled {
+                logStore.setDisplayActive(!running)
+                logStore.log("[steam-ui-render] log-list-hidden=\(running ? 1 : 0); raw capture retained")
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            library.refreshFlag()
+            if IDeckState.enabled {
+                LibraryController.shared.configure(enabled: true, ownsInput: !ideck.running || ideck.menu)
+            } else {
+                if library.enabled && library.current == nil { MetalHostView.shared.isHidden = true }
+            }
+        }
+        .onAppear {
+            library.refreshFlag()
+            jit_install_trap_handler()
+            entitlements = EntitlementStatus.check()
+            logEntitlementStatus()
+            logStore.log("[build] \(BuildStamp.text)")
+            DeviceDiagnostics.logStartup()
+            DockOffline.begin()
+            FrontendChoice.logStartup()
+            DeviceLoadDiagnostics.start()
+            // Madeira Dock: an unconsumed sign-in transfer from an earlier run goes.
+            if wine_process_is_running() == 0 { MadeiraDock.cleanup() }
+            // madeira-bcd: the Dock's Reset sets the VC++ markers back to a new prefix's
+            // values, read from the bundled prefix template (DockReset.swift).
+            DockReset.baselineProvider = { DockReset.templateRegistry { madeira_extract_prefix_tgz($0, $1) } }
+            // Explicit developer arguments only; ordinary launch starts nothing.
+            // Reuse the normal paired JIT flow for controlled remote tests.
+            if SteamUIExperiment.enabled && ProcessInfo.processInfo.arguments.contains("madeira-steam-client-restore") {
+                automaticProbeRequested = true
+                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+                let bundleID = Bundle.main.bundleIdentifier
+                logStore.log("[steam-ui] restoring official client public files; preserving account/game data")
+                Task.detached {
+                    do {
+                        _ = try SteamUIExperiment.restorePinnedX86(source: docs.appendingPathComponent("Steam32OfficialRepair"), prefix: docs.appendingPathComponent("wine"), flag: "1", bundleID: bundleID)
+                        await MainActor.run {
+                            logStore.log("[steam-ui] restored official pinned x86 client; public-file rollback retained; account/game data preserved")
+                            // Large file restoration can fragment the JIT address window.
+                            // Start Steam only after reopening in a fresh app process.
+                            ideck.refresh()
+                            logStore.log("[steam-ui] client restore complete; reopen iDeck before starting Steam")
+                        }
+                    } catch {
+                        await MainActor.run { logStore.log("[steam-ui] client restore refused or failed: \(error.localizedDescription)", level: .error) }
+                    }
+                }
+            }
+            let automaticATL = ProcessInfo.processInfo.arguments.contains("madeira-atlthunk-diagnostics")
+            let automaticCEF64Component = ProcessInfo.processInfo.arguments.contains("madeira-cef64-component-diagnostics")
+            let automaticPlatform = ProcessInfo.processInfo.arguments.contains("madeira-platform-diagnostics")
+            let automaticSwiftshader = ProcessInfo.processInfo.arguments.contains("madeira-swiftshader-diagnostics")
+            let automaticKeyedEvent = ProcessInfo.processInfo.arguments.contains("madeira-keyed-event-diagnostics")
+            let automaticX86CEF = ProcessInfo.processInfo.arguments.contains("madeira-x86-cef-diagnostics")
+            let automaticNativeVM = ProcessInfo.processInfo.arguments.contains("madeira-native-vm-diagnostics")
+            let automaticReservation = ProcessInfo.processInfo.arguments.contains("madeira-reservation-diagnostics")
+            let automaticFLS = ProcessInfo.processInfo.arguments.contains("madeira-fls-diagnostics")
+            let automaticLoginFirst = ProcessInfo.processInfo.arguments.contains("madeira-steam-login-desktop-experiment")
+            let automaticRatatan = ProcessInfo.processInfo.arguments.contains("madeira-ratatan-thread-experiment")
+            let automatic64 = SteamUIExperiment.steam64
+            let automaticBigPicture = ProcessInfo.processInfo.arguments.contains("madeira-steam64-big-picture-experiment") || automaticRatatan || ProcessInfo.processInfo.arguments.contains("madeira-steam-big-picture-x86-experiment")
+            let automaticX86Client = !automatic64 && (automaticLoginFirst || automaticBigPicture || ProcessInfo.processInfo.arguments.contains("madeira-steam-ui-x86-experiment"))
+            let automaticSteamUI = automatic64 || automaticX86Client || ProcessInfo.processInfo.arguments.contains("madeira-steam-ui-experiment")
+            if IDeckState.enabled && !automaticATL && !automaticSteamUI && !automaticX86CEF && !automaticNativeVM && !automaticReservation && !automaticFLS {
+                ideck.refresh()
+                if IDeckRules.shouldAutoStart(setup: ideck.setupDone, ready: ideck.ready,
+                    automatic: ideck.autoStart, arguments: ProcessInfo.processInfo.arguments) && !automaticProbeRequested && !ideckAdvanced {
+                    automaticProbeRequested = true
+                    DispatchQueue.main.async { startIDeck() }
+                }
+            }
+            if SteamUIExperiment.enabled, !automaticProbeRequested,
+               automaticATL || automaticPlatform || automaticSwiftshader || automaticKeyedEvent || automaticX86CEF || automaticNativeVM || automaticReservation || automaticSteamUI || automaticFLS || ProcessInfo.processInfo.arguments.contains("madeira-runtime-diagnostics") {
+                automaticProbeRequested = true
+                DispatchQueue.main.async {
+                    launchAfterJIT = {
+                        if automaticCEF64Component { startCEF64ComponentProbe() }
+                        else if automaticNativeVM { startSteamUINativeVMProbe() }
+                        else if automaticATL { startSteamUIProbe(atlThunk: true) }
+                        else if automaticSteamUI { startSteamUIExperiment(x86Client: automaticX86Client, bigPicture: automaticBigPicture, loginFirst: automaticLoginFirst, ratatanThreadTest: automaticRatatan) }
+                        else { startSteamUIProbe(fls: automaticFLS, reservation: automaticReservation, x86CEF: automaticX86CEF, keyedEvent: automaticKeyedEvent, swiftshader: automaticSwiftshader, platform: automaticPlatform) }
+                    }
+                    enableJIT()
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: SteamSignIn.didChange)) { _ in
+            if !SteamSignIn.isSignedIn { MadeiraDock.cleanup() }
+        }
+        // A Home Screen shortcut (madeira://play?exe=...) starts its library entry,
+        // now or, from a cold start, once the library is up.
+        .onReceive(ShortcutRouter.shared.$pendingExe) { _ in launchPendingShortcut() }
+        .onChange(of: library.enabled) { _, _ in launchPendingShortcut() }
+        .onReceive(NotificationCenter.default.publisher(for: .appMenuAddCustomGame)) { _ in handleMenuAddCustomGame() }
+        .onReceive(NotificationCenter.default.publisher(for: .appMenuLaunchDesktop)) { _ in handleMenuLaunchDesktop() }
+        .onReceive(NotificationCenter.default.publisher(for: .appMenuLaunchSteamDesktop)) { _ in handleMenuLaunchSteamDesktop() }
+        .onReceive(NotificationCenter.default.publisher(for: .appMenuLaunchSteamBigPicture)) { _ in handleMenuLaunchSteamBigPicture() }
     }
 
     /// The developer interface. Orientation comes from the view's own shape, not
