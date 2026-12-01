@@ -132,7 +132,8 @@ int main(void) {
 '''
 
 identity = library[library.index('enum LibraryBuildIdentity {'):library.index('\n/// Whether JIT is available')]
-profile = library[library.index('private struct SteamSettingsProfile {'):library.index('private struct SteamSettingsAccountRow:')]
+profile_source = (ROOT / 'app/Madeira/SteamAccountProfile.swift').read_text(encoding='utf-8')
+profile = profile_source[:profile_source.index('struct SteamProfileSnapshot:')]
 swift_test = r'''
 assert(LibraryBuildIdentity.label(["CFBundleShortVersionString": "0.1.3", "CFBundleVersion": "237",
     "IDeckSourceCommit": "abcdef0"]) == "Build 237 · abcdef0")

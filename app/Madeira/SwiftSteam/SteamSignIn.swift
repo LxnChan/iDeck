@@ -137,7 +137,10 @@ final class SteamSignInModel: ObservableObject {
 
     init() { refresh() }
 
-    func refresh() { accountName = SteamSignIn.accountName }
+    func refresh() {
+        let current = SteamSignIn.accountName
+        if current != accountName { accountName = current }
+    }
 
     func beginQR() {
         cancelSignIn()

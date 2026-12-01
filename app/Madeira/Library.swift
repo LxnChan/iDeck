@@ -2370,73 +2370,75 @@ struct LibraryGroupedGames<LocalCell: View>: View {
     }
 }
 
-/// Profile requests use a public Steam ID and never send authentication tokens.
-private struct SteamSettingsProfile {
-    let name: String
-    let avatarURL: URL?
+/// Shared ownership keeps sidebar updates from canceling or clearing an avatar.
+@MainActor private final class SteamAccountProfileModel: ObservableObject {
+    static let shared = SteamAccountProfileModel()
+    @Published private(set) var profile: SteamSettingsProfile?
+    @Published private(set) var avatar: UIImage?
+    private(set) var accountName: String?
+    private var generation = UUID()
+    private var loading = false
+    private var nextRefresh = Date.distantPast
+    private let loader = SteamProfileLoader(directory: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("SteamAccountProfiles", isDirectory: true))
 
-    static func steamID(refreshToken: String) -> UInt64? {
-        let parts = refreshToken.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3, parts[1].utf8.count <= 8192 else { return nil }
-        var payload = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        payload += String(repeating: "=", count: (4 - payload.count % 4) % 4)
-        guard let data = Data(base64Encoded: payload),
-              let claims = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let subject = claims["sub"] as? String, let id = UInt64(subject), id > 0 else { return nil }
-        return id
-    }
-
-    static func parse(_ data: Data, steamID: UInt64) -> SteamSettingsProfile? {
-        guard data.count <= 256 * 1024 else { return nil }
-        let fields = ProfileXML()
-        let parser = XMLParser(data: data)
-        parser.shouldResolveExternalEntities = false
-        parser.delegate = fields
-        guard parser.parse(), fields.values["steamID64"] == String(steamID) else { return nil }
-        let name = (fields.values["steamID"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return nil }
-        let avatar = URL(string: fields.values["avatarFull"] ?? "")
-        let trustedAvatar = avatar.flatMap { url -> URL? in
-            guard url.scheme == "https", let host = url.host,
-                  host.hasSuffix(".steamstatic.com") || host == "steamcdn-a.akamaihd.net" else { return nil }
-            return url
+    func refresh(account: String?, force: Bool = false) async {
+        if accountName != account {
+            generation = UUID(); accountName = account
+            profile = nil; avatar = nil; loading = false; nextRefresh = .distantPast
         }
-        return SteamSettingsProfile(name: name, avatarURL: trustedAvatar)
-    }
-
-    private final class ProfileXML: NSObject, XMLParserDelegate {
-        var values: [String: String] = [:]
-        private var path: [String] = []
-        func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
-                    qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-            path.append(elementName)
+        guard let account, !loading, force || Date() >= nextRefresh else { return }
+        loading = true
+        let current = generation
+        defer { if generation == current { loading = false } }
+        let credentials = await Task.detached(priority: .utility) { () -> (id: UInt64, access: String, refresh: String)? in
+            guard let tokens = SteamTokenStore().loadTokens(),
+                  let usable = SteamSignIn.usable(accountName: tokens.accountName, refreshToken: tokens.refreshToken, now: Date()),
+                  usable.accountName == account,
+                  let id = SteamSettingsProfile.steamID(refreshToken: tokens.refreshToken)
+                    ?? SteamSettingsProfile.steamID(refreshToken: tokens.accessToken)
+                    ?? (tokens.steamID > 0 ? tokens.steamID : nil) else { return nil }
+            let expired = SteamSignIn.expiry(of: tokens.accessToken).map { $0 <= Date() } ?? false
+            return (id, expired ? "" : tokens.accessToken, tokens.refreshToken)
+        }.value
+        guard generation == current, !Task.isCancelled else { return }
+        nextRefresh = Date().addingTimeInterval(60)
+        guard let credentials else { return }
+        if let cached = await loader.cached(credentials.id) {
+            guard generation == current, !Task.isCancelled else { return }
+            profile = cached.profile; avatar = UIImage(data: cached.image)
+            if cached.isFresh && !force { nextRefresh = cached.updated.addingTimeInterval(6 * 3600); return }
         }
-        func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-            path.removeLast()
-        }
-        func parser(_ parser: XMLParser, foundCharacters string: String) { append(string) }
-        func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
-            if let text = String(data: CDATABlock, encoding: .utf8) { append(text) }
-        }
-        private func append(_ text: String) {
-            guard path.count == 2, path.first == "profile", let key = path.last,
-                  ["steamID64", "steamID", "avatarFull"].contains(key) else { return }
-            values[key, default: ""] += text
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = 20
+        let session = NetworkProxySettings.shared.makeSession(configuration: configuration, delegate: SteamProfileRedirects())
+        defer { session.invalidateAndCancel() }
+        do {
+            let snapshot = try await loader.refresh(steamID: credentials.id, accessToken: credentials.access, refreshToken: credentials.refresh,
+                fetch: { request in try await session.data(for: request) }, prepareImage: { data in
+                    await Task.detached(priority: .utility) {
+                        UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 112, height: 112))?.pngData()
+                    }.value
+                })
+            guard generation == current, !Task.isCancelled else { return }
+            profile = snapshot.profile; avatar = UIImage(data: snapshot.image)
+            nextRefresh = snapshot.updated.addingTimeInterval(6 * 3600)
+        } catch {
+            guard generation == current, !Task.isCancelled else { return }
+            SteamLog.event("[steam-profile] refresh unavailable reason=\(SteamSignIn.reason(error))")
         }
     }
 }
 
 private struct SteamSettingsAccountRow: View {
     @ObservedObject private var account = SteamSignInModel.shared
-    @State private var profile: SteamSettingsProfile?
-    @State private var avatar: UIImage?
-    @State private var profileAccount: String?
+    @ObservedObject private var identity = SteamAccountProfileModel.shared
 
     var body: some View {
-        let current = profileAccount == account.accountName
+        let current = identity.accountName == account.accountName
         HStack(spacing: 12) {
             Group {
-                if current, let avatar {
+                if current, let avatar = identity.avatar {
                     Image(uiImage: avatar).resizable().scaledToFill()
                 } else {
                     Image(systemName: "person.crop.circle.fill").resizable().scaledToFit()
@@ -2445,42 +2447,14 @@ private struct SteamSettingsAccountRow: View {
             }
             .frame(width: 56, height: 56).clipShape(Circle()).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text((current ? profile?.name : nil) ?? account.accountName ?? "Steam")
+                Text((current ? identity.profile?.name : nil) ?? account.accountName ?? "Steam")
                     .font(.headline).lineLimit(2)
                 Text(account.signedIn ? "Steam account, client, and saves" : "Sign in, client, and saves")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 10)
-        .task(id: account.accountName) {
-            profile = nil; avatar = nil; profileAccount = account.accountName
-            guard let name = account.accountName, let tokens = SteamTokenStore().loadTokens(),
-                  tokens.accountName == name,
-                  let id = SteamSettingsProfile.steamID(refreshToken: tokens.refreshToken) else { return }
-            let session = NetworkProxySettings.shared.makeSession()
-            defer { session.invalidateAndCancel() }
-            do {
-                var request = URLRequest(url: URL(string: "https://steamcommunity.com/profiles/\(id)/?xml=1")!)
-                request.timeoutInterval = 15
-                let (data, response) = try await session.data(for: request)
-                guard (response as? HTTPURLResponse)?.statusCode == 200,
-                      let metadata = SteamSettingsProfile.parse(data, steamID: id),
-                      !Task.isCancelled, account.accountName == name else { return }
-                profile = metadata
-                if let url = metadata.avatarURL {
-                    var imageRequest = URLRequest(url: url)
-                    imageRequest.timeoutInterval = 15
-                    let (image, response) = try await session.data(for: imageRequest)
-                    guard (response as? HTTPURLResponse)?.statusCode == 200, image.count <= 2 * 1024 * 1024,
-                          !Task.isCancelled, account.accountName == name else { return }
-                    avatar = UIImage(data: image)
-                }
-            } catch {
-                // Keep the local account name and placeholder when the profile is unavailable.
-            }
-        }
-        .onAppear { account.refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: SteamSignIn.didChange)) { _ in account.refresh() }
+        .onAppear { Task { await identity.refresh(account: account.accountName) } }
     }
 }
 
@@ -2567,6 +2541,7 @@ private struct LibraryCreditsSection: View {
 }
 
 struct LibraryView: View {
+    @ObservedObject private var steamAccount = SteamSignInModel.shared
     @ObservedObject private var model = LibraryModel.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
@@ -2666,6 +2641,13 @@ struct LibraryView: View {
     }
     var body: some View {
         navigation
+        .task(id: steamAccount.accountName) {
+            await SteamAccountProfileModel.shared.refresh(account: steamAccount.accountName)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: SteamSignIn.didChange)) { _ in
+            steamAccount.refresh()
+            Task { await SteamAccountProfileModel.shared.refresh(account: steamAccount.accountName, force: true) }
+        }
         .safeAreaInset(edge: .bottom) {
             if controller.connected {
                 Label("\(controller.name) · A Select · B Back · LB/RB Library/Settings", systemImage: "gamecontroller.fill")
@@ -2867,7 +2849,11 @@ struct LibraryView: View {
     }
     private func switchTab(to newTab: Int) {
         guard newTab != tab else { return }
-        withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .default) {
+        // Replacing a library grid and expanding the sidebar in one implicit
+        // animation makes every card and form row participate in the transition.
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
             tab = newTab
             settingsColumns = .all
             settingsCompactColumn = .sidebar
