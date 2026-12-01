@@ -8,18 +8,20 @@ import sys
 
 
 PATCH = Path(__file__).resolve().with_name("console-cell-width.patch")
+VT_PATCH = Path(__file__).resolve().with_name("console-vt-processing.patch")
 WINE = PATCH.parents[2] / "wine"
 
 
 def apply(wine=WINE):
-    command = ["git", "-C", str(wine), "apply"]
-    if subprocess.run(command + ["--reverse", "--check", str(PATCH)],
-                      capture_output=True).returncode == 0:
-        print("Shared console overlay already applied")
-        return
-    subprocess.run(command + ["--check", str(PATCH)], check=True)
-    subprocess.run(command + [str(PATCH)], check=True)
-    print("Applied shared console cell-width overlay")
+    for patch, description in ((PATCH, "console cell-width"), (VT_PATCH, "console VT processing")):
+        command = ["git", "-C", str(wine), "apply"]
+        if subprocess.run(command + ["--reverse", "--check", str(patch)],
+                          capture_output=True).returncode == 0:
+            print(f"Shared {description} overlay already applied")
+            continue
+        subprocess.run(command + ["--check", str(patch)], check=True)
+        subprocess.run(command + [str(patch)], check=True)
+        print(f"Applied shared {description} overlay")
 
 
 if __name__ == "__main__":

@@ -102,6 +102,8 @@ class ConsoleCellWidth(unittest.TestCase):
             target = work / "programs/conhost/window.c"
             target.parent.mkdir(parents=True)
             shutil.copyfile(original, target)
+            for name in ["conhost.c", "conhost.h"]:
+                shutil.copyfile(wine / "programs/conhost" / name, target.parent / name)
             subprocess.run(["git", "init", "-q", str(work)], check=True)
             reverse = ["git", "-C", str(work), "apply", "--reverse"]
             if subprocess.run(reverse + ["--check", str(OVERLAY.PATCH)], capture_output=True).returncode == 0:
@@ -109,6 +111,8 @@ class ConsoleCellWidth(unittest.TestCase):
             before = target.read_text(encoding="utf-8")
             OVERLAY.apply(work)
             after = target.read_text(encoding="utf-8")
+            self.assertIn("ENABLE_VIRTUAL_TERMINAL_PROCESSING", (target.parent / "conhost.c").read_text(encoding="utf-8"))
+            self.assertTrue((target.parent / "console_vt.h").is_file())
             OVERLAY.apply(work)
             self.assertEqual(after, target.read_text(encoding="utf-8"), "overlay must be idempotent")
             compiler = os.environ.get("IDECK_TEST_CC") or shutil.which("clang") or shutil.which("cc")

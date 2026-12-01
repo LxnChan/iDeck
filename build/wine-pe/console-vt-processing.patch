@@ -1,0 +1,631 @@
+diff --git a/programs/conhost/conhost.c b/programs/conhost/conhost.c
+index 82987435..48104fc9 100644
+--- a/programs/conhost/conhost.c
++++ b/programs/conhost/conhost.c
+@@ -122,6 +122,7 @@ static struct screen_buffer *create_screen_buffer( struct console *console, int
+         screen_buffer->font.weight = FW_NORMAL;
+         screen_buffer->font.pitch_family = FIXED_PITCH | FF_DONTCARE;
+     }
++    screen_buffer->vt_default_attr = screen_buffer->attr;
+ 
+     if (wine_rb_put( &screen_buffer_map, LongToPtr(id), &screen_buffer->entry ))
+     {
+@@ -460,6 +461,399 @@ static void write_char( struct screen_buffer *screen_buffer, WCHAR ch, RECT *upd
+     screen_buffer->cursor_x++;
+ }
+ 
++static void vt_mark_all( struct screen_buffer *screen_buffer, RECT *update_rect )
++{
++    update_rect->left = 0;
++    update_rect->top = 0;
++    update_rect->right = screen_buffer->width - 1;
++    update_rect->bottom = screen_buffer->height - 1;
++}
++
++static void vt_mark_range( struct screen_buffer *screen_buffer, RECT *update_rect, size_t first, size_t last )
++{
++    unsigned int first_y = first / screen_buffer->width, last_y = last / screen_buffer->width;
++    unsigned int left = first_y == last_y ? first % screen_buffer->width : 0;
++    unsigned int right = first_y == last_y ? last % screen_buffer->width : screen_buffer->width - 1;
++
++    update_rect->left = min( update_rect->left, (int)left );
++    update_rect->top = min( update_rect->top, (int)first_y );
++    update_rect->right = max( update_rect->right, (int)right );
++    update_rect->bottom = max( update_rect->bottom, (int)last_y );
++}
++
++static void vt_erase_range( struct screen_buffer *screen_buffer, RECT *update_rect, size_t first, size_t last )
++{
++    char_info_t cell = { ' ', screen_buffer->attr };
++    size_t i, total = (size_t)screen_buffer->width * screen_buffer->height;
++
++    if (first >= total) return;
++    last = min( last, total - 1 );
++    for (i = first; i <= last; i++) screen_buffer->data[i] = cell;
++    vt_mark_range( screen_buffer, update_rect, first, last );
++}
++
++static unsigned int vt_param( const struct console_vt_sequence *sequence, unsigned int index,
++                              unsigned int default_value )
++{
++    if (index >= sequence->param_count || !sequence->params[index]) return default_value;
++    return sequence->params[index];
++}
++
++static unsigned int vt_palette_index( struct screen_buffer *screen_buffer, unsigned int red,
++                                      unsigned int green, unsigned int blue )
++{
++    unsigned int i, best = 0;
++    unsigned long best_distance = ULONG_MAX;
++
++    for (i = 0; i < ARRAY_SIZE(screen_buffer->color_map); i++)
++    {
++        COLORREF color = screen_buffer->color_map[i];
++        long dr = (long)GetRValue( color ) - red;
++        long dg = (long)GetGValue( color ) - green;
++        long db = (long)GetBValue( color ) - blue;
++        unsigned long distance = dr * dr + dg * dg + db * db;
++        if (distance < best_distance)
++        {
++            best = i;
++            best_distance = distance;
++        }
++    }
++    return best;
++}
++
++static unsigned int vt_xterm_color( struct screen_buffer *screen_buffer, unsigned int index )
++{
++    static const unsigned char levels[] = { 0, 95, 135, 175, 215, 255 };
++    unsigned int red, green, blue;
++
++    if (index < 16)
++    {
++        static const unsigned char ansi_to_console[] = { 0, 4, 2, 6, 1, 5, 3, 7 };
++        return ansi_to_console[index & 7] + (index & 8);
++    }
++    if (index < 232)
++    {
++        index -= 16;
++        red = levels[index / 36];
++        green = levels[index / 6 % 6];
++        blue = levels[index % 6];
++    }
++    else
++    {
++        red = green = blue = 8 + (index - 232) * 10;
++    }
++    return vt_palette_index( screen_buffer, red, green, blue );
++}
++
++static void vt_set_color( struct screen_buffer *screen_buffer, int background, unsigned int index )
++{
++    unsigned int shift = background ? 4 : 0;
++    unsigned int mask = background ? 0xf0 : 0x0f;
++
++    screen_buffer->attr = (screen_buffer->attr & ~mask) | ((index & 0x0f) << shift);
++}
++
++static void vt_set_basic_color( struct screen_buffer *screen_buffer, int background, unsigned int color,
++                                int bright )
++{
++    static const unsigned char ansi_to_console[] = { 0, 4, 2, 6, 1, 5, 3, 7 };
++    unsigned int shift = background ? 4 : 0;
++    unsigned int mask = background ? 0x70 : 0x07;
++    unsigned int intensity = background ? BACKGROUND_INTENSITY : FOREGROUND_INTENSITY;
++    unsigned int value = ansi_to_console[color & 7];
++
++    screen_buffer->attr = (screen_buffer->attr & ~mask) | (value << shift);
++    if (bright) screen_buffer->attr |= intensity;
++    else if (background) screen_buffer->attr &= ~intensity;
++}
++
++static void vt_set_rgb_color( struct screen_buffer *screen_buffer, int background,
++                              unsigned int red, unsigned int green, unsigned int blue )
++{
++    vt_set_color( screen_buffer, background,
++                  vt_palette_index( screen_buffer, min( red, 255u ), min( green, 255u ), min( blue, 255u ) ) );
++}
++
++static void vt_sgr( struct screen_buffer *screen_buffer, const struct console_vt_sequence *sequence )
++{
++    unsigned int i, code;
++
++    for (i = 0; i < sequence->param_count; i++)
++    {
++        code = sequence->params[i];
++        switch (code)
++        {
++        case 0:
++            screen_buffer->attr = screen_buffer->vt_default_attr;
++            screen_buffer->vt_reverse = 0;
++            break;
++        case 1:
++            screen_buffer->attr |= FOREGROUND_INTENSITY;
++            break;
++        case 2:
++        case 22:
++            screen_buffer->attr &= ~FOREGROUND_INTENSITY;
++            break;
++        case 7:
++            if (!screen_buffer->vt_reverse)
++            {
++                screen_buffer->attr = (screen_buffer->attr << 4 & 0xf0) |
++                                      (screen_buffer->attr >> 4 & 0x0f) |
++                                      (screen_buffer->attr & 0xff00);
++                screen_buffer->vt_reverse = 1;
++            }
++            break;
++        case 27:
++            if (screen_buffer->vt_reverse)
++            {
++                screen_buffer->attr = (screen_buffer->attr << 4 & 0xf0) |
++                                      (screen_buffer->attr >> 4 & 0x0f) |
++                                      (screen_buffer->attr & 0xff00);
++                screen_buffer->vt_reverse = 0;
++            }
++            break;
++        case 39:
++            screen_buffer->attr = (screen_buffer->attr & ~0x0f) | (screen_buffer->vt_default_attr & 0x0f);
++            break;
++        case 49:
++            screen_buffer->attr = (screen_buffer->attr & ~0xf0) | (screen_buffer->vt_default_attr & 0xf0);
++            break;
++        default:
++            if (code >= 30 && code <= 37) vt_set_basic_color( screen_buffer, FALSE, code - 30, FALSE );
++            else if (code >= 40 && code <= 47) vt_set_basic_color( screen_buffer, TRUE, code - 40, FALSE );
++            else if (code >= 90 && code <= 97) vt_set_basic_color( screen_buffer, FALSE, code - 90, TRUE );
++            else if (code >= 100 && code <= 107) vt_set_basic_color( screen_buffer, TRUE, code - 100, TRUE );
++            else if (code == 38 || code == 48)
++            {
++                int background = code == 48;
++                if (i + 1 < sequence->param_count && sequence->params[i + 1] == 5 &&
++                    i + 2 < sequence->param_count)
++                {
++                    vt_set_color( screen_buffer, background,
++                                  vt_xterm_color( screen_buffer, min( sequence->params[i + 2], 255 ) ) );
++                    i += 2;
++                }
++                else if (i + 1 < sequence->param_count && sequence->params[i + 1] == 2 &&
++                         i + 4 < sequence->param_count)
++                {
++                    vt_set_rgb_color( screen_buffer, background, sequence->params[i + 2],
++                                      sequence->params[i + 3], sequence->params[i + 4] );
++                    i += 4;
++                }
++            }
++            break;
++        }
++    }
++}
++
++static void vt_shift_chars( struct screen_buffer *screen_buffer, RECT *update_rect, unsigned int count,
++                            int insert )
++{
++    unsigned int x = get_bounded_cursor_x( screen_buffer ), y = screen_buffer->cursor_y;
++    unsigned int available = screen_buffer->width - x;
++    size_t row = (size_t)y * screen_buffer->width;
++
++    count = min( count, available );
++    if (!count) return;
++    if (insert)
++    {
++        memmove( &screen_buffer->data[row + x + count], &screen_buffer->data[row + x],
++                 (available - count) * sizeof(*screen_buffer->data) );
++        vt_erase_range( screen_buffer, update_rect, row + x, row + x + count - 1 );
++    }
++    else
++    {
++        memmove( &screen_buffer->data[row + x], &screen_buffer->data[row + x + count],
++                 (available - count) * sizeof(*screen_buffer->data) );
++        vt_erase_range( screen_buffer, update_rect, row + screen_buffer->width - count,
++                        row + screen_buffer->width - 1 );
++    }
++    vt_mark_range( screen_buffer, update_rect, row + x, row + screen_buffer->width - 1 );
++}
++
++static void vt_shift_lines( struct screen_buffer *screen_buffer, RECT *update_rect, unsigned int count,
++                            int insert )
++{
++    unsigned int y = screen_buffer->cursor_y, available = screen_buffer->height - y, row;
++
++    count = min( count, available );
++    if (!count) return;
++    if (insert)
++    {
++        memmove( &screen_buffer->data[(size_t)(y + count) * screen_buffer->width],
++                 &screen_buffer->data[(size_t)y * screen_buffer->width],
++                 (size_t)(available - count) * screen_buffer->width * sizeof(*screen_buffer->data) );
++        row = y;
++    }
++    else
++    {
++        memmove( &screen_buffer->data[(size_t)y * screen_buffer->width],
++                 &screen_buffer->data[(size_t)(y + count) * screen_buffer->width],
++                 (size_t)(available - count) * screen_buffer->width * sizeof(*screen_buffer->data) );
++        row = screen_buffer->height - count;
++    }
++    for (; row < (insert ? y + count : screen_buffer->height); row++)
++    {
++        unsigned int x;
++        for (x = 0; x < screen_buffer->width; x++)
++            screen_buffer->data[(size_t)row * screen_buffer->width + x] = (char_info_t){ ' ', screen_buffer->attr };
++    }
++    vt_mark_all( screen_buffer, update_rect );
++}
++
++static void vt_process_csi( struct screen_buffer *screen_buffer, RECT *update_rect,
++                            const struct console_vt_sequence *sequence )
++{
++    unsigned int count = vt_param( sequence, 0, 1 );
++
++    if (sequence->private_mode)
++    {
++        if (sequence->final == 'h' || sequence->final == 'l')
++        {
++            unsigned int i;
++            for (i = 0; i < sequence->param_count; i++)
++            {
++                if (sequence->params[i] == 25) screen_buffer->cursor_visible = sequence->final == 'h';
++                else if (sequence->params[i] == 7)
++                {
++                    if (sequence->final == 'h') screen_buffer->mode |= ENABLE_WRAP_AT_EOL_OUTPUT;
++                    else screen_buffer->mode &= ~ENABLE_WRAP_AT_EOL_OUTPUT;
++                }
++            }
++        }
++        return;
++    }
++
++    switch (sequence->final)
++    {
++    case 'A': screen_buffer->cursor_y -= min( screen_buffer->cursor_y, count ); break;
++    case 'B': screen_buffer->cursor_y = min( screen_buffer->height - 1, screen_buffer->cursor_y + count ); break;
++    case 'C': screen_buffer->cursor_x = min( screen_buffer->width - 1, get_bounded_cursor_x( screen_buffer ) + count ); break;
++    case 'D': screen_buffer->cursor_x -= min( get_bounded_cursor_x( screen_buffer ), count ); break;
++    case 'E':
++        screen_buffer->cursor_y = min( screen_buffer->height - 1, screen_buffer->cursor_y + count );
++        screen_buffer->cursor_x = 0;
++        break;
++    case 'F':
++        screen_buffer->cursor_y -= min( screen_buffer->cursor_y, count );
++        screen_buffer->cursor_x = 0;
++        break;
++    case 'G':
++    case '`': screen_buffer->cursor_x = min( screen_buffer->width - 1, vt_param( sequence, 0, 1 ) - 1 ); break;
++    case 'd': screen_buffer->cursor_y = min( screen_buffer->height - 1, vt_param( sequence, 0, 1 ) - 1 ); break;
++    case 'H':
++    case 'f':
++        screen_buffer->cursor_y = min( screen_buffer->height - 1, vt_param( sequence, 0, 1 ) - 1 );
++        screen_buffer->cursor_x = min( screen_buffer->width - 1, vt_param( sequence, 1, 1 ) - 1 );
++        break;
++    case 'J':
++        switch (sequence->params[0])
++        {
++        case 0:
++            vt_erase_range( screen_buffer, update_rect,
++                            (size_t)screen_buffer->cursor_y * screen_buffer->width + get_bounded_cursor_x( screen_buffer ),
++                            (size_t)screen_buffer->width * screen_buffer->height - 1 );
++            break;
++        case 1:
++            vt_erase_range( screen_buffer, update_rect, 0,
++                            (size_t)screen_buffer->cursor_y * screen_buffer->width + get_bounded_cursor_x( screen_buffer ) );
++            break;
++        case 2:
++        case 3:
++            vt_erase_range( screen_buffer, update_rect, 0,
++                            (size_t)screen_buffer->width * screen_buffer->height - 1 );
++            break;
++        }
++        break;
++    case 'K':
++        switch (sequence->params[0])
++        {
++        case 0:
++            vt_erase_range( screen_buffer, update_rect,
++                            (size_t)screen_buffer->cursor_y * screen_buffer->width + get_bounded_cursor_x( screen_buffer ),
++                            (size_t)(screen_buffer->cursor_y + 1) * screen_buffer->width - 1 );
++            break;
++        case 1:
++            vt_erase_range( screen_buffer, update_rect, (size_t)screen_buffer->cursor_y * screen_buffer->width,
++                            (size_t)screen_buffer->cursor_y * screen_buffer->width + get_bounded_cursor_x( screen_buffer ) );
++            break;
++        case 2:
++            vt_erase_range( screen_buffer, update_rect, (size_t)screen_buffer->cursor_y * screen_buffer->width,
++                            (size_t)(screen_buffer->cursor_y + 1) * screen_buffer->width - 1 );
++            break;
++        }
++        break;
++    case 'X':
++        vt_erase_range( screen_buffer, update_rect,
++                        (size_t)screen_buffer->cursor_y * screen_buffer->width + get_bounded_cursor_x( screen_buffer ),
++                        (size_t)screen_buffer->cursor_y * screen_buffer->width +
++                        min( screen_buffer->width - 1, get_bounded_cursor_x( screen_buffer ) + count - 1 ) );
++        break;
++    case '@': vt_shift_chars( screen_buffer, update_rect, count, TRUE ); break;
++    case 'P': vt_shift_chars( screen_buffer, update_rect, count, FALSE ); break;
++    case 'L': vt_shift_lines( screen_buffer, update_rect, count, TRUE ); break;
++    case 'M': vt_shift_lines( screen_buffer, update_rect, count, FALSE ); break;
++    case 'S':
++        {
++            unsigned int cursor_y = screen_buffer->cursor_y;
++            screen_buffer->cursor_y = 0;
++            vt_shift_lines( screen_buffer, update_rect, count, FALSE );
++            screen_buffer->cursor_y = cursor_y;
++        }
++        break;
++    case 'T':
++        {
++            unsigned int cursor_y = screen_buffer->cursor_y;
++            screen_buffer->cursor_y = 0;
++            vt_shift_lines( screen_buffer, update_rect, count, TRUE );
++            screen_buffer->cursor_y = cursor_y;
++        }
++        break;
++    case 'm': vt_sgr( screen_buffer, sequence ); break;
++    case 's':
++        screen_buffer->vt_saved_cursor_x = screen_buffer->cursor_x;
++        screen_buffer->vt_saved_cursor_y = screen_buffer->cursor_y;
++        screen_buffer->vt_cursor_saved = 1;
++        break;
++    case 'u':
++        if (screen_buffer->vt_cursor_saved)
++        {
++            screen_buffer->cursor_x = min( screen_buffer->width - 1, screen_buffer->vt_saved_cursor_x );
++            screen_buffer->cursor_y = min( screen_buffer->height - 1, screen_buffer->vt_saved_cursor_y );
++        }
++        break;
++    }
++    scroll_to_cursor( screen_buffer );
++}
++
++static BOOL vt_process_char( struct screen_buffer *screen_buffer, RECT *update_rect, WCHAR ch )
++{
++    struct console_vt_sequence sequence;
++    int result = console_vt_feed( &screen_buffer->vt_parser, ch, &sequence );
++
++    if (result == 2)
++    {
++        if (sequence.kind == 1)
++        {
++            if (sequence.final == '7')
++            {
++                screen_buffer->vt_saved_cursor_x = screen_buffer->cursor_x;
++                screen_buffer->vt_saved_cursor_y = screen_buffer->cursor_y;
++                screen_buffer->vt_cursor_saved = 1;
++            }
++            else if (sequence.final == '8' && screen_buffer->vt_cursor_saved)
++            {
++                screen_buffer->cursor_x = min( screen_buffer->width - 1, screen_buffer->vt_saved_cursor_x );
++                screen_buffer->cursor_y = min( screen_buffer->height - 1, screen_buffer->vt_saved_cursor_y );
++                scroll_to_cursor( screen_buffer );
++            }
++        }
++        else if (sequence.kind == 2) vt_process_csi( screen_buffer, update_rect, &sequence );
++        return TRUE;
++    }
++    return result != 0;
++}
++
+ static NTSTATUS read_complete( struct console *console, NTSTATUS status, const void *buf, size_t size, int signal )
+ {
+     SERVER_START_REQ( get_next_console_request )
+@@ -2046,6 +2440,8 @@ static NTSTATUS set_output_info( struct screen_buffer *screen_buffer,
+     if (params->mask & SET_CONSOLE_OUTPUT_INFO_ATTR)
+     {
+         screen_buffer->attr = info->attr;
++        if (!(screen_buffer->mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING))
++            screen_buffer->vt_default_attr = info->attr;
+     }
+     if (params->mask & SET_CONSOLE_OUTPUT_INFO_POPUP_ATTR)
+     {
+@@ -2114,6 +2510,8 @@ static NTSTATUS write_console( struct screen_buffer *screen_buffer, const WCHAR
+ 
+     for (i = 0; i < len; i++)
+     {
++        if ((screen_buffer->mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) &&
++            vt_process_char( screen_buffer, &update_rect, buffer[i] )) continue;
+         if (screen_buffer->mode & ENABLE_PROCESSED_OUTPUT)
+         {
+             switch (buffer[i])
+@@ -2585,6 +2983,17 @@ static NTSTATUS screen_buffer_ioctl( struct screen_buffer *screen_buffer, unsign
+ 
+     case IOCTL_CONDRV_SET_MODE:
+         if (in_size != sizeof(unsigned int) || *out_size) return STATUS_INVALID_PARAMETER;
++        if (!(screen_buffer->mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) &&
++            (*(unsigned int *)in_data & ENABLE_VIRTUAL_TERMINAL_PROCESSING))
++        {
++            screen_buffer->vt_default_attr = screen_buffer->attr;
++            screen_buffer->vt_reverse = 0;
++        }
++        if (!(*(unsigned int *)in_data & ENABLE_VIRTUAL_TERMINAL_PROCESSING))
++        {
++            screen_buffer->vt_parser.state = CONSOLE_VT_NORMAL;
++            screen_buffer->vt_reverse = 0;
++        }
+         screen_buffer->mode = *(unsigned int *)in_data;
+         TRACE( "set %x mode\n", screen_buffer->mode );
+         return STATUS_SUCCESS;
+diff --git a/programs/conhost/conhost.h b/programs/conhost/conhost.h
+index be17cf5e..f161f549 100644
+--- a/programs/conhost/conhost.h
++++ b/programs/conhost/conhost.h
+@@ -33,6 +33,7 @@
+ 
+ #include "wine/condrv.h"
+ #include "wine/rbtree.h"
++#include "console_vt.h"
+ 
+ struct history_line
+ {
+@@ -123,6 +124,12 @@ struct screen_buffer
+     unsigned int           cursor_visible;      /* cursor visibility flag */
+     unsigned int           cursor_x;            /* position of cursor */
+     unsigned int           cursor_y;            /* position of cursor */
++    unsigned int           vt_saved_cursor_x;
++    unsigned int           vt_saved_cursor_y;
++    unsigned int           vt_cursor_saved;
++    unsigned short         vt_default_attr;
++    unsigned int           vt_reverse;
++    struct console_vt_parser vt_parser;
+     unsigned short         attr;                /* default fill attributes (screen colors) */
+     unsigned short         popup_attr;          /* pop-up color attributes */
+     unsigned int           max_width;           /* size (w-h) of the window given font size */
+diff --git a/programs/conhost/console_vt.h b/programs/conhost/console_vt.h
+new file mode 100644
+index 00000000..4766c43b
+--- /dev/null
++++ b/programs/conhost/console_vt.h
+@@ -0,0 +1,152 @@
++/*
++ * Copyright 2026 Madeira
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#ifndef CONSOLE_VT_H
++#define CONSOLE_VT_H
++
++#define CONSOLE_VT_MAX_PARAMS 16
++
++enum console_vt_parser_state
++{
++    CONSOLE_VT_NORMAL,
++    CONSOLE_VT_ESCAPE,
++    CONSOLE_VT_CSI,
++    CONSOLE_VT_OSC,
++    CONSOLE_VT_OSC_ESCAPE,
++    CONSOLE_VT_IGNORE,
++};
++
++struct console_vt_parser
++{
++    unsigned int state;
++    unsigned int private_mode;
++    unsigned int param_count;
++    unsigned int params[CONSOLE_VT_MAX_PARAMS];
++};
++
++struct console_vt_sequence
++{
++    unsigned int kind;
++    unsigned int private_mode;
++    unsigned int param_count;
++    unsigned int params[CONSOLE_VT_MAX_PARAMS];
++    unsigned int final;
++};
++
++/* Return false only when the character should be written as ordinary text. */
++static inline int console_vt_feed( struct console_vt_parser *parser, unsigned int ch,
++                                   struct console_vt_sequence *sequence )
++{
++    unsigned int index;
++
++    if (parser->state == CONSOLE_VT_NORMAL)
++    {
++        if (ch != 0x1b) return 0;
++        parser->state = CONSOLE_VT_ESCAPE;
++        return 1;
++    }
++
++    if (ch == 0x18 || ch == 0x1a)
++    {
++        parser->state = CONSOLE_VT_NORMAL;
++        return 1;
++    }
++
++    if (ch == 0x1b && parser->state != CONSOLE_VT_OSC)
++    {
++        parser->state = CONSOLE_VT_ESCAPE;
++        return 1;
++    }
++
++    switch (parser->state)
++    {
++    case CONSOLE_VT_ESCAPE:
++        if (ch == '[')
++        {
++            parser->state = CONSOLE_VT_CSI;
++            parser->private_mode = 0;
++            parser->param_count = 1;
++            for (index = 0; index < CONSOLE_VT_MAX_PARAMS; index++) parser->params[index] = 0;
++            return 1;
++        }
++        if (ch == ']')
++        {
++            parser->state = CONSOLE_VT_OSC;
++            return 1;
++        }
++        parser->state = CONSOLE_VT_NORMAL;
++        if (ch == '7' || ch == '8')
++        {
++            sequence->kind = 1;
++            sequence->private_mode = 0;
++            sequence->param_count = 0;
++            sequence->final = ch;
++            return 2;
++        }
++        if (ch >= 0x20 && ch <= 0x2f) parser->state = CONSOLE_VT_IGNORE;
++        return 1;
++
++    case CONSOLE_VT_CSI:
++        if (ch >= '0' && ch <= '9')
++        {
++            index = parser->param_count - 1;
++            if (parser->params[index] < 100000)
++            {
++                parser->params[index] = parser->params[index] * 10 + ch - '0';
++                if (parser->params[index] > 100000) parser->params[index] = 100000;
++            }
++            return 1;
++        }
++        if (ch == ';' || ch == ':')
++        {
++            if (parser->param_count == CONSOLE_VT_MAX_PARAMS)
++            {
++                parser->state = CONSOLE_VT_IGNORE;
++                return 1;
++            }
++            parser->params[parser->param_count++] = 0;
++            return 1;
++        }
++        if (ch == '?' && parser->param_count == 1 && !parser->params[0])
++        {
++            parser->private_mode = 1;
++            return 1;
++        }
++        if (ch >= 0x20 && ch <= 0x2f)
++        {
++            parser->state = CONSOLE_VT_IGNORE;
++            return 1;
++        }
++        if (ch >= 0x40 && ch <= 0x7e)
++        {
++            sequence->kind = 2;
++            sequence->private_mode = parser->private_mode;
++            sequence->param_count = parser->param_count;
++            sequence->final = ch;
++            for (index = 0; index < parser->param_count; index++) sequence->params[index] = parser->params[index];
++            parser->state = CONSOLE_VT_NORMAL;
++            return 2;
++        }
++        return 1;
++
++    case CONSOLE_VT_OSC:
++        if (ch == 0x07) parser->state = CONSOLE_VT_NORMAL;
++        else if (ch == 0x1b) parser->state = CONSOLE_VT_OSC_ESCAPE;
++        return 1;
++
++    case CONSOLE_VT_OSC_ESCAPE:
++        parser->state = ch == '\\' ? CONSOLE_VT_NORMAL : CONSOLE_VT_OSC;
++        return 1;
++
++    case CONSOLE_VT_IGNORE:
++        if (ch >= 0x40 && ch <= 0x7e) parser->state = CONSOLE_VT_NORMAL;
++        return 1;
++    }
++
++    parser->state = CONSOLE_VT_NORMAL;
++    return 1;
++}
++
++#endif /* CONSOLE_VT_H */
