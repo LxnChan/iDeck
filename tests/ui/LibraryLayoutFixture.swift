@@ -50,8 +50,21 @@ struct Measure: View {
             Color.clear.onChange(of: geometry.frame(in: .global), initial: true) { _, frame in
                 LayoutReport.frames[id] = frame
             }
+            .background(NativeMeasure(id: id))
         }
     }
+}
+private final class MeasuredView: UIView {
+    var measurementID = ""
+}
+private struct NativeMeasure: UIViewRepresentable {
+    let id: String
+    func makeUIView(context: Context) -> MeasuredView {
+        let view = MeasuredView()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+    func updateUIView(_ view: MeasuredView, context: Context) { view.measurementID = id }
 }
 @MainActor enum LayoutReport {
     static var frames: [String: CGRect] = [:]
@@ -66,6 +79,12 @@ struct Measure: View {
         func walk(_ view: UIView) {
             guard !view.isHidden, view.alpha > 0.01 else { return }
             let frame = view.convert(view.bounds, to: window)
+            // Hidden split-view columns can keep publishing SwiftUI coordinates.
+            // Prefer markers in the actual visible hierarchy at capture time.
+            if let marker = view as? MeasuredView, frame.intersects(window.bounds),
+               frame.width > 0, frame.height > 0 {
+                frames[marker.measurementID] = frame
+            }
             if let bar = view as? UINavigationBar, !bar.isHidden { bars.append(rect(frame)) }
             if let button = view as? UIButton {
                 buttons.append(["label": button.accessibilityLabel ?? button.currentTitle ?? "",
