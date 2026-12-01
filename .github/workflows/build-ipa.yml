@@ -1,6 +1,6 @@
 name: Build iDeck IPA
-# Pushes use their commit subject; manual builds supply their change title.
-run-name: ${{ inputs.run_title || github.event.head_commit.message }}
+# An empty push run-name lets GitHub use only the commit subject, excluding sign-off lines.
+run-name: ${{ inputs.run_title || '' }}
 
 on:
   workflow_dispatch:
