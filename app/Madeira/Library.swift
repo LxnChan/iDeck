@@ -2972,57 +2972,66 @@ struct LibraryView: View {
         }
     }
     private func settingsDetail(_ page: LibrarySettingsPage) -> some View {
-        Form {
-            Section {
-                VStack(alignment: .leading, spacing: 12) {
-                    Image(systemName: page.symbol)
-                        .font(.system(size: 30, weight: .medium)).foregroundStyle(.white)
-                        .frame(width: 60, height: 60)
-                        .background(page.color, in: RoundedRectangle(cornerRadius: 14))
-                        .accessibilityHidden(true)
-                    Text(page.title).font(.title2.bold())
-                    Text(page.summary).foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 12)
-            }
-            switch page {
-            case .steam:
-                if SteamSettingsSection.shown { SteamSettingsSection(open: { settingsSheet = $0 }) }
-                if IDeckState.enabled { steamClientSettings }
-                SavesSection()
-            case .runtime:
-                Section { LibraryStatus().listRowBackground(Color.clear) }
-                JITSettingsSection()
-                if MadeiraConfig.flag("MADEIRA_RUNTIME_SETTINGS") {
-                    RuntimeMemorySyncSettings(open: { settingsSheet = $0 }, refresh: settingsRefresh)
-                    if !settingsQuery.isEmpty {
-                        SettingsSearchResults(query: settingsQuery, refresh: settingsRefresh)
+        Group {
+            if page == .storage {
+                ExternalStorageSettings(title: page.title) { settingsIntroduction(page) }
+            } else {
+                Form {
+                    settingsIntroduction(page)
+                    switch page {
+                    case .steam:
+                        if SteamSettingsSection.shown { SteamSettingsSection(open: { settingsSheet = $0 }) }
+                        if IDeckState.enabled { steamClientSettings }
+                        SavesSection()
+                    case .runtime:
+                        Section { LibraryStatus().listRowBackground(Color.clear) }
+                        JITSettingsSection()
+                        if MadeiraConfig.flag("MADEIRA_RUNTIME_SETTINGS") {
+                            RuntimeMemorySyncSettings(open: { settingsSheet = $0 }, refresh: settingsRefresh)
+                            if !settingsQuery.isEmpty {
+                                SettingsSearchResults(query: settingsQuery, refresh: settingsRefresh)
+                            }
+                        }
+                        WineMonoSettingsSection()
+                        LegacyRuntimeSettingsSection()
+                    case .network:
+                        NetworkProxySettingsSection()
+                    case .display:
+                        Section("Pointer") { LibraryPointerSettings() }
+                        DesktopWallpaperSettings()
+                        if MadeiraConfig.flag("MADEIRA_RUNTIME_SETTINGS") { DisplayRateSettings() }
+                    case .storage:
+                        EmptyView()
+                    case .diagnostics:
+                        diagnosticSettings
+                    case .about:
+                        Section("iDeck") {
+                            Text(LibraryBuildIdentity.current)
+                            Text("Run Windows Steam and compatible PC games locally on iOS and iPadOS, powered by Madeira, Wine, FEX-Emu, and DXMT.")
+                                .foregroundStyle(.secondary)
+                            Link("Project on GitHub", destination: URL(string: "https://github.com/LxnChan/iDeck")!)
+                        }
+                        LibraryCreditsSection()
                     }
                 }
-                WineMonoSettingsSection()
-                LegacyRuntimeSettingsSection()
-            case .network:
-                NetworkProxySettingsSection()
-            case .display:
-                Section("Pointer") { LibraryPointerSettings() }
-                DesktopWallpaperSettings()
-                if MadeiraConfig.flag("MADEIRA_RUNTIME_SETTINGS") { DisplayRateSettings() }
-            case .storage:
-                ExternalStorageSection()
-            case .diagnostics:
-                diagnosticSettings
-            case .about:
-                Section("iDeck") {
-                    Text(LibraryBuildIdentity.current)
-                    Text("Run Windows Steam and compatible PC games locally on iOS and iPadOS, powered by Madeira, Wine, FEX-Emu, and DXMT.")
-                        .foregroundStyle(.secondary)
-                    Link("Project on GitHub", destination: URL(string: "https://github.com/LxnChan/iDeck")!)
-                }
-                LibraryCreditsSection()
             }
         }
         .navigationTitle(page.title)
         .navigationBarTitleDisplayMode(.inline)
+    }
+    private func settingsIntroduction(_ page: LibrarySettingsPage) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 12) {
+                Image(systemName: page.symbol)
+                    .font(.system(size: 30, weight: .medium)).foregroundStyle(.white)
+                    .frame(width: 60, height: 60)
+                    .background(page.color, in: RoundedRectangle(cornerRadius: 14))
+                    .accessibilityHidden(true)
+                Text(page.title).font(.title2.bold())
+                Text(page.summary).foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 12)
+        }
     }
     private var steamClientSettings: some View {
         Section {

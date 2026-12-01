@@ -9,6 +9,7 @@ them when the corresponding compiler is not installed.
 """
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,7 +28,7 @@ assert 'Text("Appearance")' not in library and 'Text("Interface")' not in librar
 details = library[library.index('    private func settingsDetail('):library.index('    private var steamClientSettings:')]
 steam_page = details[details.index('case .steam:'):details.index('case .runtime:')]
 assert 'SteamSettingsSection(' in steam_page and 'steamClientSettings' in steam_page and 'SavesSection()' in steam_page
-assert 'case .diagnostics:\n                diagnosticSettings' in details
+assert re.search(r'case \.diagnostics:\s+diagnosticSettings', details)
 assert 'SettingsSearchResults(' in details
 for option in ('Extended logging', 'Liquid metal', 'Use developer interface'):
     assert settings.count(f'Toggle("{option}"') == 1
