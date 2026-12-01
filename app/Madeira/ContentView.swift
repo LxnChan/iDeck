@@ -1429,6 +1429,10 @@ struct ContentView: View {
                 }
             }
         }
+        .jitFailureAlert()
+        .onChange(of: jitCoordinator.enableFailureMessage) { _, message in
+            if message != nil { devSheet = nil }
+        }
         .steamCompatibilityAlert($library.compatibilityPrompt)
         .onChange(of: library.compatibilityPrompt != nil) { _, showing in
             if showing { devSheet = nil }
@@ -2643,7 +2647,7 @@ struct ContentView: View {
             logStore.log(String(format: "[jit-signing] get-task-allow is missing (cs-flags=0x%x): no debugger can attach to this copy, "
                                 + "so JIT cannot be enabled. Reinstall Madeira with a development certificate.",
                                 SigningStatus.current.flags), level: .error)
-            if library.enabled { library.error = SigningStatus.notDebuggableMessage }
+            jitCoordinator.enableFailureMessage = SigningStatus.notDebuggableMessage
             launchAfterJITEnded(started: false)
             return
         }
@@ -2665,7 +2669,7 @@ struct ContentView: View {
                 }
                 jitStatus = .unavailable
                 logStore.log("Failed to enable JIT: \(failure.localizedDescription)", level: .error)
-                if library.enabled { library.error = failure.localizedDescription }
+                jitCoordinator.enableFailureMessage = failure.localizedDescription
             }
         }
     }
