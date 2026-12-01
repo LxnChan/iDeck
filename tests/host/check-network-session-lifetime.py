@@ -39,7 +39,7 @@ for path in APP.rglob('*.swift'):
     assert 'NetworkProxySettings.session' not in path.read_text(encoding='utf-8'), path
 for name in ['Library.swift', 'SwiftSteam/Auth/SteamAuthAPI.swift']:
     source = (APP / name).read_text(encoding='utf-8')
-    assert source.count('NetworkProxySettings.shared.makeSession()') == source.count('defer { session.invalidateAndCancel() }')
+    assert source.count('NetworkProxySettings.shared.makeSession(') == source.count('defer { session.invalidateAndCancel() }')
 assert 'session.finishTasksAndInvalidate()' in (APP / 'WineMono.swift').read_text(encoding='utf-8')
 print('PASS: one scoped install pool reaches directory, manifests, and chunks; temporary callers release sessions')
 swift = shutil.which('swiftc')
