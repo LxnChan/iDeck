@@ -60,6 +60,22 @@ def fixture(source):
         .replace('// PRODUCTION_NAVIGATION', navigation)
 
 
+def toolbar_control(report, identifier):
+    snapshot = report['frames'][identifier]
+    if snapshot['x'] >= 0 and snapshot['y'] >= 0:
+        return snapshot
+    # Native toolbar glyphs use offscreen SwiftUI snapshots. Measure the rendered
+    # UIButton instead, matching its identifier or distinct intrinsic glyph size.
+    buttons = report['buttons']
+    matches = [button for button in buttons if button.get('identifier') == identifier]
+    if not matches:
+        matches = [button for button in buttons
+                   if abs(button['frame']['width'] - snapshot['width']) <= 0.5
+                   and abs(button['frame']['height'] - snapshot['height']) <= 0.5]
+    assert len(matches) == 1, ('could not identify rendered toolbar control', identifier, snapshot, buttons)
+    return matches[0]['frame']
+
+
 def check(report, name):
     frames = report['frames']
     header = frames['app-identity']
@@ -79,13 +95,20 @@ def check(report, name):
                header['y'] + header['height'] <= bar['y'] + bar['height'] + 1
                for bar in report['navigationBars']), (name, 'header is outside navigation bars', report)
     if name.startswith('library'):
-        controls = [frames[key] for key in ['library-settings', 'library-sort', 'library-add']]
-        for rect in controls:
-            assert rect['width'] >= 24, (name, 'toolbar action collapsed', controls)
+        identifiers = ['library-settings', 'library-sort', 'library-add']
+        controls = [toolbar_control(report, key) for key in identifiers]
+        for identifier, rect in zip(identifiers, controls):
+            intrinsic = frames[identifier]
+            assert rect['width'] >= intrinsic['width'] - 0.5 and rect['height'] >= intrinsic['height'] - 0.5, (name, 'toolbar action collapsed', rect, intrinsic)
+            assert min(rect['width'], rect['height']) >= 16, (name, 'toolbar glyph missing', rect)
+            assert rect['x'] >= header['x'] + header['width'], (name, 'toolbar overlaps identity', rect, header)
             assert rect['x'] + rect['width'] <= report['window']['width'], (name, 'toolbar action outside window', rect)
+            assert any(rect['y'] >= bar['y'] and rect['y'] + rect['height'] <= bar['y'] + bar['height']
+                       for bar in report['navigationBars']), (name, 'action outside navigation bar', rect)
         assert all(left['x'] + left['width'] <= right['x'] + 1
                    for left, right in zip(controls, controls[1:])), (name, 'incorrect toolbar order', controls)
-        assert max(rect['y'] for rect in controls) - min(rect['y'] for rect in controls) <= 4, (name, 'toolbar actions wrap', controls)
+        centers = [rect['y'] + rect['height'] / 2 for rect in controls]
+        assert max(centers) - min(centers) <= 4, (name, 'toolbar actions wrap', controls)
     else:
         assert frames['settings-done']['width'] >= 30, (name, 'return to library action missing', frames)
 

@@ -69,6 +69,7 @@ struct Measure: View {
             if let bar = view as? UINavigationBar, !bar.isHidden { bars.append(rect(frame)) }
             if let button = view as? UIButton {
                 buttons.append(["label": button.accessibilityLabel ?? button.currentTitle ?? "",
+                                "identifier": button.accessibilityIdentifier ?? "",
                                 "frame": rect(frame)])
             }
             for child in view.subviews { walk(child) }
