@@ -246,8 +246,6 @@ final class JITCoordinator: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var status: String?
     @Published private(set) var error: String?
-    /// Shared by the main interface and JIT setup so failures survive closing setup.
-    @Published var enableFailureMessage: String?
     @Published private(set) var txmPresent: Bool?
     @Published private(set) var pairingImported = JITPairingFileStore.isImported
     @Published private(set) var pairingSource = JITPairingFileStore.source
@@ -700,49 +698,6 @@ enum LocalDevVPN {
     }
 }
 
-private struct JITFailureAlert: ViewModifier {
-    @ObservedObject private var coordinator = JITCoordinator.shared
-    @State private var sharingLog = false
-    let inSetup: Bool
-
-    private var isActive: Bool { coordinator.showSetup == inSetup }
-
-    func body(content: Content) -> some View {
-        content
-            .alert("Couldn't Enable JIT", isPresented: Binding(
-                get: { isActive && coordinator.enableFailureMessage != nil },
-                set: { if !$0 && isActive { coordinator.enableFailureMessage = nil } }
-            ), presenting: coordinator.enableFailureMessage) { _ in
-                Button("OK", role: .cancel) { coordinator.enableFailureMessage = nil }
-                Button("Share Current Log") {
-                    coordinator.enableFailureMessage = nil
-                    sharingLog = true
-                }
-            } message: { failure in
-                Text("""
-                \(failure)
-
-                Try these steps in order, retrying JIT after each:
-
-                1. Redownload the Developer Disk Image (DDI) in JIT setup, or in StikDebug if you use it.
-                2. Restart your device.
-                3. Open Settings > Privacy & Security > Developer Mode. Turn it off and restart your device. Turn it back on, then complete the required restart and confirmation.
-
-                Before retrying, reconnect LocalDevVPN (or your compatible debug VPN) and unlock your device. If JIT still fails, share the current log for troubleshooting.
-                """)
-            }
-            .sheet(isPresented: $sharingLog) {
-                ActivitySheet(items: [LogStore.shared.runtimeLogURL])
-            }
-    }
-}
-
-extension View {
-    func jitFailureAlert(inSetup: Bool = false) -> some View {
-        modifier(JITFailureAlert(inSetup: inSetup))
-    }
-}
-
 struct JITSettingsSection: View {
     @ObservedObject private var coordinator = JITCoordinator.shared
     @ObservedObject private var onboarding = OnboardingModel.shared
@@ -849,7 +804,7 @@ struct JITSetupView: View {
                     Section {
                         Button("Check setup") { coordinator.prepareBuiltIn() }
                             .disabled(coordinator.busy || !coordinator.pairingImported)
-                        Button("Enable JIT") { coordinator.enableBuiltIn(completion: reportEnableFailure) }
+                        Button("Enable JIT") { coordinator.enableBuiltIn() }
                             .disabled(coordinator.busy || !coordinator.pairingImported)
                         Button("Redownload Developer Disk Image") {
                             coordinator.redownloadDDI()
@@ -858,7 +813,7 @@ struct JITSetupView: View {
                 } else {
                     Section {
                         if StikJITHelper.isAvailable {
-                            Button("Enable JIT with StikDebug") { coordinator.enable(completion: reportEnableFailure) }
+                            Button("Enable JIT with StikDebug") { coordinator.enable() { _ in } }
                         } else {
                             Link("Install StikDebug",
                                  destination: URL(string: "https://github.com/StikDebug/StikDebug/releases/latest")!)
@@ -893,7 +848,6 @@ struct JITSetupView: View {
                 }
             }
         }
-        .jitFailureAlert(inSetup: true)
         .fileImporter(isPresented: $importing,
                       allowedContentTypes: [.propertyList, .data]) { result in
             if case .success(let url) = result {
@@ -904,12 +858,5 @@ struct JITSetupView: View {
             }
         }
         .onAppear { coordinator.refreshPairingStatus() }
-    }
-
-    private func reportEnableFailure(_ result: Result<Void, Error>) {
-        if case .failure(let failure) = result {
-            LogStore.shared.log("Failed to enable JIT: \(failure.localizedDescription)", level: .error)
-            coordinator.enableFailureMessage = failure.localizedDescription
-        }
     }
 }
