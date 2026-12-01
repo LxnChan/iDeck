@@ -1,11 +1,12 @@
 # Source-built StikJIT for iDeck alpha
 
 The release replaces StikJIT's opaque prebuilt `libidevice_ffi.a` with a locked
-source build. Swift/JS remains StikJIT 1.9.0 at
-`32287268fa5824f9edce4cb359f5833ce0cf7b00`; idevice is v0.1.68 at
+source build. Swift/JS is StikJIT 2.0.1 at
+`b3e01a30ded4cd0b27cf1b6bd42f123bbdf49c3a`; idevice is v0.1.68 at
 `d32c8189c51c2789496b0768039419c3705498c3`.
 
-Requirements: macOS/Xcode with iOS SDK, Rust with `aarch64-apple-ios`, Python 3.9+.
+Requirements: macOS with Xcode 27.1 or newer, Rust with `aarch64-apple-ios`,
+and Python 3.9+.
 Obtain those two pinned Git source checkouts, then run from iDeck:
 
 ```sh

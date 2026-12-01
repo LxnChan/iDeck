@@ -7,7 +7,7 @@ STIK_SRC="$(cd "$1" && pwd)"
 IDEVICE_SRC="$(cd "$2" && pwd)"
 OUT="$3"
 RECIPE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-python3 "$RECIPE/verify-source.py" "$STIK_SRC" 32287268fa5824f9edce4cb359f5833ce0cf7b00
+python3 "$RECIPE/verify-source.py" "$STIK_SRC" b3e01a30ded4cd0b27cf1b6bd42f123bbdf49c3a
 python3 "$RECIPE/verify-source.py" "$IDEVICE_SRC" d32c8189c51c2789496b0768039419c3705498c3
 [[ ! -e "$OUT" ]] || { echo 'Output directory must not already exist' >&2; exit 1; }
 mkdir -p "$OUT"
@@ -33,15 +33,15 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -enable-library-evolution \
   -emit-module-interface-path "$OUT/StikJIT.framework/Modules/StikJIT.swiftmodule/arm64-apple-ios.swiftinterface" \
   -emit-objc-header-path "$OUT/StikJIT.framework/Headers/StikJIT-Swift.h" \
   "$STIK_SRC"/Sources/*.swift -o "$OUT/StikJIT.framework/StikJIT"
-cp "$STIK_SRC"/Resources/*.js "$OUT/StikJIT.framework/"
+cp "$STIK_SRC"/Scripts/*.js "$OUT/StikJIT.framework/"
 python3 - "$OUT/StikJIT.framework/Info.plist" <<'PY'
 import plistlib,sys
 from pathlib import Path
 Path(sys.argv[1]).write_bytes(plistlib.dumps({
     'CFBundleExecutable':'StikJIT', 'CFBundleIdentifier':'com.stik.StikJIT',
     'CFBundleName':'StikJIT', 'CFBundlePackageType':'FMWK',
-    'CFBundleInfoDictionaryVersion':'6.0', 'CFBundleShortVersionString':'1.9.0',
-    'CFBundleVersion':'10', 'CFBundleSupportedPlatforms':['iPhoneOS'],
+    'CFBundleInfoDictionaryVersion':'6.0', 'CFBundleShortVersionString':'2.0.1',
+    'CFBundleVersion':'12', 'CFBundleSupportedPlatforms':['iPhoneOS'],
     'MinimumOSVersion':'17.4'}))
 PY
 echo "Built $OUT/StikJIT.framework from pinned Swift and Rust source"

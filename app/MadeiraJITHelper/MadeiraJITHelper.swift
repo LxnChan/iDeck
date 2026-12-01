@@ -135,6 +135,7 @@ private actor MadeiraJITWork {
                     targetPID: targetPID,
                     pairingFile: pairingURL,
                     ddiPaths: paths,
+                    configuration: .init(automaticallyDiscoverRSDPort: true),
                     script: .customBase64(scriptBase64),
                     forceScript: true,
                     preparationProgress: { self.preparationProgress($0) },

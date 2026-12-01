@@ -19,7 +19,7 @@ pins; read docs/DISTRIBUTION.md before sharing binaries.
    archive and prefix-template artifacts listed in PUBLIC_SOURCE_EXCLUSIONS.json.
    Reconstruct the Wine prefix using the documented prefix/bootstrap scripts;
    no authenticated development prefix is provided.
-4. Build StikJIT1.9.0 with pinned idevice source using
+4. Build StikJIT 2.0.1 with pinned idevice source using
    [the release recipe](../build/stikjit-source/README.md); honor its MPL/idevice
    notices. Obtain Apple's converter under its own agreement, or use the
    separately licensed library in the IPA for its permitted shader-conversion

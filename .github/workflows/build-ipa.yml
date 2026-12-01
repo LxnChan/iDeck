@@ -1,6 +1,6 @@
 name: Build iDeck IPA
-# Pushes inherit the commit subject; manual builds supply their change title.
-run-name: ${{ inputs.run_title || '' }}
+# Pushes use their commit subject; manual builds supply their change title.
+run-name: ${{ inputs.run_title || github.event.head_commit.message }}
 
 on:
   workflow_dispatch:
@@ -214,7 +214,7 @@ jobs:
           [ -f "app/Madeira/libxxhash.a" ] && cp -f app/Madeira/libxxhash.a FEX/build-ios/External/xxhash/cmake_unofficial/ || true
           [ -f "app/Madeira/libsoftfloat_3e.a" ] && cp -f app/Madeira/libsoftfloat_3e.a FEX/build-ios/External/SoftFloat-3e/ || true
 
-          # 3. Ensure base IPA components (prefix-template, StikJIT binary, libmetalirconverter, ideck-control)
+          # 3. Ensure base IPA components (prefix-template, libmetalirconverter, ideck-control)
           echo "==> Fetching base IPA for companion runtime binaries..."
           gh release download "$RELEASE_TAG" --dir "$DOWNLOAD_DIR" --pattern "*.ipa" 2>/dev/null || \
           gh release download "$RELEASE_TAG" --repo "$UPSTREAM_REPO" --dir "$DOWNLOAD_DIR" --pattern "*.ipa" 2>/dev/null || \
@@ -230,19 +230,6 @@ jobs:
             if [ -f "/tmp/base_extract/Payload/Madeira.app/prefix-template.tar.gz" ]; then
               cp -vf "/tmp/base_extract/Payload/Madeira.app/prefix-template.tar.gz" "app/Madeira/prefix-template.tar.gz"
               echo "Successfully extracted prefix-template.tar.gz"
-            fi
-
-            # Extract StikJIT framework binary & Info.plist
-            unzip -q -o "$BASE_IPA" "Payload/Madeira.app/Frameworks/StikJIT.framework/*" -d /tmp/base_extract 2>/dev/null || true
-            if [ -f "/tmp/base_extract/Payload/Madeira.app/Frameworks/StikJIT.framework/StikJIT" ]; then
-              mkdir -p "app/Frameworks/StikJIT.xcframework/ios-arm64/StikJIT.framework"
-              cp -vf "/tmp/base_extract/Payload/Madeira.app/Frameworks/StikJIT.framework/StikJIT" "app/Frameworks/StikJIT.xcframework/ios-arm64/StikJIT.framework/StikJIT"
-              chmod +x "app/Frameworks/StikJIT.xcframework/ios-arm64/StikJIT.framework/StikJIT"
-              echo "Successfully staged StikJIT binary from $BASE_IPA"
-            fi
-            if [ -f "/tmp/base_extract/Payload/Madeira.app/Frameworks/StikJIT.framework/Info.plist" ]; then
-              cp -vf "/tmp/base_extract/Payload/Madeira.app/Frameworks/StikJIT.framework/Info.plist" "app/Frameworks/StikJIT.xcframework/ios-arm64/StikJIT.framework/Info.plist"
-              echo "Successfully staged StikJIT Info.plist from $BASE_IPA"
             fi
 
             # Extract libmetalirconverter.dylib if present
@@ -283,22 +270,31 @@ jobs:
                    app/Madeira/legal \
                    app/Madeira/licenses
 
-          # Fallback for StikJIT binary from upstream StikDebug/StikJIT release
-          if [ ! -f "app/Frameworks/StikJIT.xcframework/ios-arm64/StikJIT.framework/StikJIT" ]; then
-            echo "Fetching StikJIT from upstream StikDebug/StikJIT release 1.9.0..."
-            curl -fsSL -o "$DOWNLOAD_DIR/StikJIT.xcframework.zip" "https://github.com/StikDebug/StikJIT/releases/download/1.9.0/StikJIT.xcframework.zip" 2>/dev/null || true
-            if [ -f "$DOWNLOAD_DIR/StikJIT.xcframework.zip" ]; then
-              mkdir -p /tmp/stikjit_extracted
-              unzip -q -o "$DOWNLOAD_DIR/StikJIT.xcframework.zip" -d /tmp/stikjit_extracted
-              STIK_BIN=$(find /tmp/stikjit_extracted -name "StikJIT" -type f | grep "ios-arm64" | head -n 1)
-              if [ -n "$STIK_BIN" ]; then
-                mkdir -p "app/Frameworks/StikJIT.xcframework/ios-arm64/StikJIT.framework"
-                cp -vf "$STIK_BIN" "app/Frameworks/StikJIT.xcframework/ios-arm64/StikJIT.framework/StikJIT"
-                chmod +x "app/Frameworks/StikJIT.xcframework/ios-arm64/StikJIT.framework/StikJIT"
-                echo "Successfully staged StikJIT binary from official release"
-              fi
-            fi
+          # Always use the pinned upstream release, including its matching Swift interfaces and resources.
+          STIKJIT_ARCHIVE="$DOWNLOAD_DIR/StikJIT.xcframework.zip"
+          STIKJIT_URL="https://github.com/StikDebug/StikJIT/releases/download/2.0.1/StikJIT.xcframework.zip"
+          curl -fL --retry 3 --retry-all-errors -o "$STIKJIT_ARCHIVE" "$STIKJIT_URL"
+          echo "c376687326a785f5ed1da8caca08adc709b56919019dd751bca059b92b175d95  $STIKJIT_ARCHIVE" | shasum -a 256 --check
+          rm -rf /tmp/stikjit_extracted
+          mkdir -p /tmp/stikjit_extracted
+          unzip -q -o "$STIKJIT_ARCHIVE" -d /tmp/stikjit_extracted
+          STIKJIT_FRAMEWORK=$(find /tmp/stikjit_extracted -type d -path '*/ios-arm64/StikJIT.framework' -print -quit)
+          if [ -z "$STIKJIT_FRAMEWORK" ]; then
+            echo "::error::The StikJIT 2.0.1 archive has no iOS device framework"
+            exit 1
           fi
+          STIKJIT_DEST="app/Frameworks/StikJIT.xcframework/ios-arm64/StikJIT.framework"
+          rm -rf "$STIKJIT_DEST"
+          mkdir -p "$(dirname "$STIKJIT_DEST")"
+          cp -R "$STIKJIT_FRAMEWORK" "$STIKJIT_DEST"
+          chmod +x "$STIKJIT_DEST/StikJIT"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STIKJIT_DEST/Info.plist")" = "2.0.1"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$STIKJIT_DEST/Info.plist")" = "12"
+          test -s "$STIKJIT_DEST/StikJIT"
+          test -s "$STIKJIT_DEST/Modules/StikJIT.swiftmodule/arm64-apple-ios.swiftinterface"
+          test -s "$STIKJIT_DEST/universal.js"
+          test -s "$STIKJIT_DEST/legacy.js"
+          echo "Staged verified StikJIT 2.0.1 iOS framework from the official release"
 
           # A missing or incomplete runtime must fail staging, not become an empty template.
           python3 tools/check-prefix-template.py app/Madeira/prefix-template.tar.gz

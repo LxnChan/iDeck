@@ -133,7 +133,9 @@ for marker in ['JITPairing.swift in Sources', 'libmadeira_rppairing.a in Framewo
 require('app/Madeira/libmadeira_rppairing.a' in gitignore and 'build/rppairing-ios/target/' in gitignore,
         'the built library and cargo output are ignored')
 notices = app / 'legal/LICENSES-rppairing-crates.txt'
-require(notices.exists() and 'idevice 0.1.68 (MIT)' in notices.read_text(), 'crate notices are bundled')
+notice_text = notices.read_text() if notices.exists() else ''
+require('idevice 0.1.68' in notice_text and 'MIT license retrieved verbatim' in notice_text,
+        'crate notices are bundled')
 for path in ['THIRD-PARTY-NOTICES.md', 'app/Madeira/legal/THIRD-PARTY-NOTICES.md']:
     require('libmadeira_rppairing.a' in (root / path).read_text(), f'{path} lists on-device pairing')
 

@@ -100,9 +100,10 @@ require("let targetPID: Int32?" in messages and "let pairingData: Data?" in mess
         "the request (PID, pairing data, script) goes in the extension request, the answer in the item it completes with")
 helper_enable = helper[helper.index("try StikJIT.enableJIT("):]
 require("targetPID: targetPID" in helper_enable
+        and "configuration: .init(automaticallyDiscoverRSDPort: true)" in helper_enable
         and "script: .customBase64(scriptBase64)" in helper_enable
         and "forceScript: true" in helper_enable,
-        "the helper attaches to Madeira and forces its custom script")
+        "the helper discovers the RSD port, attaches to Madeira, and forces its custom script")
 require('getenv("LC_HOME_PATH")' in host,
         "built-in JIT is disabled under LiveContainer")
 
@@ -124,6 +125,21 @@ with (app / "Info.plist").open("rb") as f:
     app_plist = plistlib.load(f)
 require("stikdebug" in app_plist["LSApplicationQueriesSchemes"],
         "the app may detect the canonical StikDebug URL scheme")
+require("_remotepairing._tcp" in app_plist["NSBonjourServices"]
+        and "NSLocalNetworkUsageDescription" in app_plist,
+        "the host app declares Bonjour discovery and local-network access for StikJIT")
+framework = root / "app/Frameworks/StikJIT.xcframework/ios-arm64/StikJIT.framework"
+with (framework / "Info.plist").open("rb") as f:
+    framework_plist = plistlib.load(f)
+require(framework_plist["CFBundleShortVersionString"] == "2.0.1"
+        and framework_plist["CFBundleVersion"] == "12"
+        and "automaticallyDiscoverRSDPort" in (framework / "Modules/StikJIT.swiftmodule/arm64-apple-ios.swiftinterface").read_text(),
+        "the checked-in iOS framework interface and metadata are StikJIT 2.0.1")
+workflow = (root / ".github/workflows/build-ipa.yml").read_text()
+require("releases/download/2.0.1/StikJIT.xcframework.zip" in workflow
+        and "c376687326a785f5ed1da8caca08adc709b56919019dd751bca059b92b175d95" in workflow
+        and 'cp -R "$STIKJIT_FRAMEWORK" "$STIKJIT_DEST"' in workflow,
+        "CI verifies and stages the complete official StikJIT 2.0.1 iOS framework")
 with (root / "app/MadeiraJITHelper/Info.plist").open("rb") as f:
     helper_plist = plistlib.load(f)
 extension_info = helper_plist.get("NSExtension", {})

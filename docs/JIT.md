@@ -113,6 +113,9 @@ the helper uses StikJIT with `forceScript` enabled, stays alive while Madeira's
 script services debugger requests, and answers when the request completes.
 StikJIT.framework is in Madeira's own `Frameworks` folder (the helper loads it
 through `@executable_path/../../Frameworks`), where sideloaders re-sign it.
+The app declares the Remote Pairing Bonjour service and local-network usage so
+StikJIT can discover the current RSD port before opening its tunnel. Allow the
+local-network prompt when enabling Built-in StikJIT.
 
 An ExtensionKit extension, which the helper was before, does not survive such a
 rename: its extension point is named in files sideloaders do not rewrite, so
@@ -318,10 +321,11 @@ is missing.
 
 ## Licensing
 
-The bundled StikJIT 1.9.0 XCFramework is from
-[StikDebug/StikJIT](https://github.com/StikDebug/StikJIT/releases/tag/1.9.0)
+The bundled StikJIT 2.0.1 XCFramework is from
+[StikDebug/StikJIT](https://github.com/StikDebug/StikJIT/releases/tag/2.0.1)
 (`StikJIT.xcframework.zip` SHA-256
-`806664393770c68e75f2b6429955bfdd88cfaad09fec2ba70f8ed615ff90c060`)
+`c376687326a785f5ed1da8caca08adc709b56919019dd751bca059b92b175d95`;
+source commit `b3e01a30ded4cd0b27cf1b6bd42f123bbdf49c3a`)
 and is licensed under MPL-2.0. It includes the
 [idevice](https://github.com/jkcoxson/idevice) library, licensed under MIT.
 Corresponding source and license links are recorded in
