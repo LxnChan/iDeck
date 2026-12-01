@@ -2648,6 +2648,15 @@ struct LibraryView: View {
             steamAccount.refresh()
             Task { await SteamAccountProfileModel.shared.refresh(account: steamAccount.accountName, force: true) }
         }
+        .onReceive(proxySettings.objectWillChange.debounce(for: .milliseconds(500), scheduler: RunLoop.main)) { _ in
+            Task { await SteamAccountProfileModel.shared.refresh(account: steamAccount.accountName, force: true) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                steamAccount.refresh()
+                Task { await SteamAccountProfileModel.shared.refresh(account: steamAccount.accountName) }
+            }
+        }
         .safeAreaInset(edge: .bottom) {
             if controller.connected {
                 Label("\(controller.name) · A Select · B Back · LB/RB Library/Settings", systemImage: "gamecontroller.fill")

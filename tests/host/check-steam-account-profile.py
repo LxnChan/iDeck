@@ -94,6 +94,14 @@ actor Server {
         require(String(data: requests[0].httpBody!, encoding: .utf8)!.contains("refresh_token=synthetic%2Drefresh"), "refresh body is encoded")
         require(requests[1].url?.query?.contains("access_token=") == true, "summary uses the renewed access token")
 
+        let beforeInvalidImage = await loader.cached(user)
+        do {
+            _ = try await loader.refresh(steamID: user, accessToken: "x", fetch: fetch, prepareImage: { _ in nil })
+            preconditionFailure("undecodable images must fail")
+        } catch {}
+        let afterInvalidImage = await loader.cached(user)
+        require(beforeInvalidImage?.updated == afterInvalidImage?.updated, "invalid image responses preserve the cached avatar")
+
         do {
             _ = try await loader.refresh(steamID: other, accessToken: "x", fetch: fetch, prepareImage: { _ in nil })
             preconditionFailure("mismatched metadata must fail")

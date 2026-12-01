@@ -136,7 +136,7 @@ actor SteamProfileLoader {
                 imageRequest.timeoutInterval = 10
                 let (image, imageResponse) = try await fetch(imageRequest)
                 guard (imageResponse as? HTTPURLResponse)?.statusCode == 200, image.count <= 2 * 1024 * 1024,
-                      let prepared = await prepareImage(image) else { continue }
+                      let prepared = await prepareImage(image), !prepared.isEmpty, prepared.count <= 2 * 1024 * 1024 else { continue }
                 try Task.checkCancellation()
                 let result = SteamProfileSnapshot(steamID: steamID, profile: profile, image: prepared, updated: Date())
                 memory[steamID] = result
