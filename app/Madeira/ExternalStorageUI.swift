@@ -47,97 +47,37 @@ struct ExternalStorageIndicator: View {
     }
 }
 
-struct ExternalStorageSection: View {
-    @ObservedObject private var storage = ExternalStorage.shared
+struct ExternalStorageSettings: View {
     var body: some View {
-        Section("Storage") {
-            NavigationLink { ExternalStorageSettings() } label: {
-                Label("External storage", systemImage: "externaldrive")
-            }
-            if !storage.records.isEmpty {
-                Text("\(storage.records.filter { storage.statuses[$0.id]?.ready == true }.count) of \(storage.records.count) external folders connected")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
+        Form { ExternalStorageSection() }
+            .navigationTitle("External storage")
     }
 }
 
-struct ExternalStorageSettings: View {
+/// Reuse the same controls in Settings and the unavailable-game recovery page.
+struct ExternalStorageSection: View {
     @ObservedObject private var storage = ExternalStorage.shared
     @ObservedObject private var steam = SteamOwnedLibrary.shared
-    @ObservedObject private var library = LibraryModel.shared
     @State private var choosing = false
     @State private var remove: UUID?
     var body: some View {
-        Form {
-            Section {
-                Button { choosing = true } label: { Label("Add or reauthorize folder", systemImage: "folder.badge.plus") }
-                if storage.adding { ProgressView("Adding external folder…") }
-                else if storage.busy || storage.checking { ProgressView("Checking folder access…") }
-                if let reason = storage.changeBlockedReason {
-                    Text(reason).font(.caption).foregroundStyle(.secondary)
-                }
-                if steam.hasRecoveryChecks {
-                    Button("Pause verification") { steam.pauseRecoveryChecks() }
-                        .disabled(steam.recoveryChecksPaused)
-                } else if steam.recoveryChecksPaused {
-                    Text("Download checks are paused. Resume a download on its game page to verify and continue it.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            } footer: {
-                Text("You can add folders at any time, including during games, downloads, and verification. Add up to 16 separate, non-overlapping folders from connected external drives. Their contents appear under C:\\External. Reauthorizing the same folder keeps its game paths.")
+        Section {
+            Button { choosing = true } label: { Label("Add or reauthorize folder", systemImage: "folder.badge.plus") }
+            if storage.adding { ProgressView("Adding external folder…") }
+            else if storage.busy || storage.checking { ProgressView("Checking folder access…") }
+            if let reason = storage.changeBlockedReason {
+                Text(reason).font(.caption).foregroundStyle(.secondary)
             }
-            ForEach(storage.records) { record in
-                Section(record.name) {
-                    let status = storage.statuses[record.id] ?? .init()
-                    Label(status.message, systemImage: status.ready ? "externaldrive.badge.checkmark" : "externaldrive.badge.exclamationmark")
-                        .foregroundStyle(status.ready ? Color.primary : .secondary)
-                    Text("C:\\" + record.relativeRoot.replacingOccurrences(of: "/", with: "\\"))
-                        .font(.caption.monospaced()).textSelection(.enabled)
-                    if let bytes = status.freeBytes, status.ready {
-                        LabeledContent("Free on this drive", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                    }
-                    if record.enabled {
-                        Button("Safely disconnect") { storage.disconnect(record.id) }.disabled(!storage.canChange)
-                    } else {
-                        Button("Reconnect") { storage.reconnect(record.id) }.disabled(!storage.canChange)
-                    }
-                    Button("Remove mapping", role: .destructive) { remove = record.id }.disabled(!storage.canChange)
-                }
-            }
-            Section("Default for new Steam downloads") {
-                Picker("Install location", selection: Binding(get: { storage.downloadLibrary }, set: { storage.downloadLibrary = $0 })) {
-                    Text("Internal storage").tag(SteamInstallPaths.libraryRelative)
-                    ForEach(storage.records) { record in
-                        Text(record.name + (storage.statuses[record.id]?.ready == true ? "" : " (unavailable)"))
-                            .tag(record.relativeRoot + "/steamapps")
-                    }
-                    if storage.downloadLibrary != SteamInstallPaths.libraryRelative,
-                       !storage.records.contains(where: { $0.relativeRoot + "/steamapps" == storage.downloadLibrary }) {
-                        Text("Removed mapping (choose a location)").tag(storage.downloadLibrary)
-                    }
-                }.disabled(!storage.canChooseDownloadLibrary)
-                Text("New downloads start with this default. You can choose another location for one download on its install page. Updates and unfinished downloads keep their original location; an unavailable drive never falls back to internal storage.")
+            if steam.hasRecoveryChecks {
+                Button("Pause verification") { steam.pauseRecoveryChecks() }
+                    .disabled(steam.recoveryChecksPaused)
+            } else if steam.recoveryChecksPaused {
+                Text("Download checks are paused. Resume a download on its game page to verify and continue it.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section {
-                Button("Check connected folders") { storage.checkConnectedFolders() }
-                    .disabled(storage.busy || storage.checkFeedback == .checking)
-                switch storage.checkFeedback {
-                case .idle: EmptyView()
-                case .checking: ProgressView("Checking connected folders…")
-                case .success(let date):
-                    Label("Check successful", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                    Text("Last checked \(date.formatted(date: .omitted, time: .shortened))")
-                        .font(.caption).foregroundStyle(.secondary)
-                case .failure(let message):
-                    Label(message, systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange)
-                }
-            } footer: {
-                Text("Disconnect safely before unplugging. Removing a mapping keeps its files on the external drive. Saves stored beside a game also need that drive; Windows user folders remain in internal storage.")
-            }
+        } footer: {
+            Text("You can add folders at any time, including during games, downloads, and verification. Add up to 16 separate, non-overlapping folders from connected external drives. Their contents appear under C:\\External. Reauthorizing the same folder keeps its game paths.")
         }
-        .navigationTitle("External storage")
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
             switch result {
             case .success(let url): storage.add(url)
@@ -152,6 +92,55 @@ struct ExternalStorageSettings: View {
             Button("OK", role: .cancel) { storage.error = nil }
         } message: { Text(storage.error ?? "") }
         .onAppear { storage.start(); storage.refresh(write: true) }
+        ForEach(storage.records) { record in
+            Section(record.name) {
+                let status = storage.statuses[record.id] ?? .init()
+                Label(status.message, systemImage: status.ready ? "externaldrive.badge.checkmark" : "externaldrive.badge.exclamationmark")
+                    .foregroundStyle(status.ready ? Color.primary : .secondary)
+                Text("C:\\" + record.relativeRoot.replacingOccurrences(of: "/", with: "\\"))
+                    .font(.caption.monospaced()).textSelection(.enabled)
+                if let bytes = status.freeBytes, status.ready {
+                    LabeledContent("Free on this drive", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                }
+                if record.enabled {
+                    Button("Safely disconnect") { storage.disconnect(record.id) }.disabled(!storage.canChange)
+                } else {
+                    Button("Reconnect") { storage.reconnect(record.id) }.disabled(!storage.canChange)
+                }
+                Button("Remove mapping", role: .destructive) { remove = record.id }.disabled(!storage.canChange)
+            }
+        }
+        Section("Default for new Steam downloads") {
+            Picker("Install location", selection: Binding(get: { storage.downloadLibrary }, set: { storage.downloadLibrary = $0 })) {
+                Text("Internal storage").tag(SteamInstallPaths.libraryRelative)
+                ForEach(storage.records) { record in
+                    Text(record.name + (storage.statuses[record.id]?.ready == true ? "" : " (unavailable)"))
+                        .tag(record.relativeRoot + "/steamapps")
+                }
+                if storage.downloadLibrary != SteamInstallPaths.libraryRelative,
+                   !storage.records.contains(where: { $0.relativeRoot + "/steamapps" == storage.downloadLibrary }) {
+                    Text("Removed mapping (choose a location)").tag(storage.downloadLibrary)
+                }
+            }.disabled(!storage.canChooseDownloadLibrary)
+            Text("New downloads start with this default. You can choose another location for one download on its install page. Updates and unfinished downloads keep their original location; an unavailable drive never falls back to internal storage.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        Section {
+            Button("Check connected folders") { storage.checkConnectedFolders() }
+                .disabled(storage.busy || storage.checkFeedback == .checking)
+            switch storage.checkFeedback {
+            case .idle: EmptyView()
+            case .checking: ProgressView("Checking connected folders…")
+            case .success(let date):
+                Label("Check successful", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                Text("Last checked \(date.formatted(date: .omitted, time: .shortened))")
+                    .font(.caption).foregroundStyle(.secondary)
+            case .failure(let message):
+                Label(message, systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange)
+            }
+        } footer: {
+            Text("Disconnect safely before unplugging. Removing a mapping keeps its files on the external drive. Saves stored beside a game also need that drive; Windows user folders remain in internal storage.")
+        }
     }
 }
 

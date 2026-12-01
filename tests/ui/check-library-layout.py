@@ -43,11 +43,12 @@ def fixture(source):
     external = (ROOT / 'app/Madeira/ExternalStorageUI.swift').read_text(encoding='utf-8')
     types = header + '\n' + block(external, 'struct ExternalStorageIndicator: View')
     types += '\n' + block(source, 'private enum LibrarySettingsPage:')
-    tabs = 'navigation'
     navigation = block(source, '@ToolbarContentBuilder private var libraryToolbar:')
     navigation += '\n' + block(source, '@ToolbarContentBuilder private var settingsToolbar:')
+    for identifier in ['library-settings', 'library-sort', 'library-add', 'settings-done']:
+        marker = f'.accessibilityIdentifier("{identifier}")'
+        navigation = navigation.replace(marker, marker + f'.background(Measure(id: "{identifier}"))')
     for marker in ['private var navigation:', 'private var padNavigation:', 'private var phoneNavigation:',
-                   '@ToolbarContentBuilder private var sectionSwitcher:',
                    '@ViewBuilder private var settingsSelection:', 'private var settings:',
                    'private func switchTab(to']:
         navigation += '\n' + block(source, marker)
@@ -55,7 +56,7 @@ def fixture(source):
     end = source.index('        .onChange(of: settingsSearch)', start)
     navigation += '\n' + source[start:end] + '\n    }\n'
     template = (ROOT / 'tests/ui/LibraryLayoutFixture.swift').read_text(encoding='utf-8')
-    return template.replace('// PRODUCTION_TYPES', types).replace('// PRODUCTION_TABS', tabs) \
+    return template.replace('// PRODUCTION_TYPES', types).replace('// PRODUCTION_NAVIGATION_ROOT', 'navigation') \
         .replace('// PRODUCTION_NAVIGATION', navigation)
 
 
@@ -77,6 +78,16 @@ def check(report, name):
     assert any(header['y'] >= bar['y'] - 1 and
                header['y'] + header['height'] <= bar['y'] + bar['height'] + 1
                for bar in report['navigationBars']), (name, 'header is outside navigation bars', report)
+    if name.startswith('library'):
+        controls = [frames[key] for key in ['library-settings', 'library-sort', 'library-add']]
+        for rect in controls:
+            assert rect['width'] >= 24, (name, 'toolbar action collapsed', controls)
+            assert rect['x'] + rect['width'] <= report['window']['width'], (name, 'toolbar action outside window', rect)
+        assert all(left['x'] + left['width'] <= right['x'] + 1
+                   for left, right in zip(controls, controls[1:])), (name, 'incorrect toolbar order', controls)
+        assert max(rect['y'] for rect in controls) - min(rect['y'] for rect in controls) <= 4, (name, 'toolbar actions wrap', controls)
+    else:
+        assert frames['settings-done']['width'] >= 30, (name, 'return to library action missing', frames)
 
 
 source = (ROOT / 'app/Madeira/Library.swift').read_text(encoding='utf-8')
@@ -111,6 +122,7 @@ try:
     reports = {}
     for name, flags in [('library', []), ('settings', ['--settings']),
                         ('settings-round-trip', ['--settings', '--round-trip']),
+                        ('library-round-trip', ['--round-trip']),
                         ('settings-portrait', ['--settings', '--portrait'])]:
         subprocess.run(['xcrun', 'simctl', 'terminate', device, bundle], capture_output=True)
         container = Path(output('xcrun', 'simctl', 'get_app_container', device, bundle, 'data'))
@@ -133,7 +145,7 @@ try:
         header = reports[name]['frames']['app-identity']
         assert abs(header['x'] - library['x']) <= 4, (name, 'header horizontal jump', library, header)
         assert abs(header['y'] - library['y']) <= 4, (name, 'header vertical jump', library, header)
-    print('PASS: iPad title/build frames, toolbar containment, matching tab positions, sidebar and tab round trip, portrait')
+    print('PASS: iPad header alignment, Settings/Sort/Add order, return action, library/settings round trips, and portrait')
 finally:
     subprocess.run(['xcrun', 'simctl', 'shutdown', device], capture_output=True)
     subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True)

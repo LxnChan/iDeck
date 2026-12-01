@@ -106,7 +106,7 @@ private struct LayoutFixture: View {
     private func updateMenuContext() {}
 
     var body: some View {
-        // PRODUCTION_TABS
+        // PRODUCTION_NAVIGATION_ROOT
         .task {
             try? await Task.sleep(for: .seconds(2))
             if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
@@ -115,13 +115,17 @@ private struct LayoutFixture: View {
             }
             if ProcessInfo.processInfo.arguments.contains("--round-trip") {
                 try? await Task.sleep(for: .seconds(1))
-                tab = 0
+                switchTab(to: 0)
                 try? await Task.sleep(for: .seconds(1))
-                tab = 1
+                switchTab(to: 1)
                 try? await Task.sleep(for: .seconds(1))
                 settingsColumns = .detailOnly
                 try? await Task.sleep(for: .seconds(1))
                 settingsColumns = .all
+                if !ProcessInfo.processInfo.arguments.contains("--settings") {
+                    try? await Task.sleep(for: .seconds(1))
+                    switchTab(to: 0)
+                }
             }
             try? await Task.sleep(for: .seconds(3))
             LayoutReport.save()

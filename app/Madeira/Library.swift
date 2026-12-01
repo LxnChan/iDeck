@@ -1437,9 +1437,9 @@ enum LibraryRendererBadge {
     }
 }
 
-/// Both tabs use one indivisible toolbar item with its intrinsic width. Allowing
+/// Both pages use one indivisible toolbar item with its intrinsic width. Allowing
 /// horizontal compression here can collapse the title and spread its rows outside
-/// the navigation bar when iPadOS merges the tab bar and toolbar.
+/// the navigation bar when iPadOS combines navigation columns.
 struct LibraryAppHeader: ToolbarContent {
     var body: some ToolbarContent {
         if #available(iOS 26.0, *) {
@@ -2547,26 +2547,22 @@ private enum LibrarySettingsPage: String, CaseIterable, Identifiable {
     }
 }
 
-private struct LibraryCreditsView: View {
+private struct LibraryCreditsSection: View {
     var body: some View {
-        Form {
-            Section {
-                MadeiraCredit(name: "Kusch Qin", handle: "kuscholar", role: "Created upstream iDeck, the project this fork is based on. iDeck builds on Madeira to run Windows Steam and compatible PC games locally on iOS and iPadOS.")
-                MadeiraCredit(name: "Will Faust", handle: "willfaust", role: "Created Madeira")
-                MadeiraCredit(name: "Nick", handle: "125hz", role: "32-bit game support, the game library and Madeira Dock")
-                MadeiraCredit(name: "Jfishin", handle: "Jfishin", role: "The original native Steam sign-in, library and downloads")
-                MadeiraCredit(name: "Jesse", handle: "JesseLovelace", role: "Steam Cloud saves, faster game launches, and fixes that let more games run")
-                MadeiraCredit(name: "Dan Perks", handle: "danperks", role: "In-app JIT without StikDebug, and pairing without a computer")
-                MadeiraCredit(name: "bahacan16", handle: "bahacan16", role: "Direct3D 12 and DXMT fixes, game launcher windows, per-game settings, PlayStation controllers, and save backups")
-                MadeiraCredit(name: "spitefulowl", handle: "spitefulowl", role: "Wine and FEX runtime fixes, DXMT texture and memory fixes, audio, the swap tier, and library launch options")
-                MadeiraCredit(name: "meshoklv", handle: "meshoklv", role: "Controller fixes for games that ship their own XInput or need focus, touch taps that stay off the mouse, and a crash-guard fix")
-                MadeiraCredit(name: "TheHadesc", handle: "TheHadesc", role: "Madeira Dock starts for games whose Steam launch entries do not start at zero, and a touch gamepad that survives the in-game keyboard")
-            } header: { Text("Credits") } footer: {
-                Text("Madeira is built on Wine, FEX-Emu, DXMT by Feifan He (3Shain) with the Direct3D 9 frontend by David Acevedo (dacevedo12), rpmalloc by Mattias Jansson, StikDebug, StikJIT and idevice. Thank you to everyone who contributes to these projects.")
-            }
+        Section {
+            MadeiraCredit(name: "Kusch Qin", handle: "kuscholar", role: "Created upstream iDeck, the project this fork is based on. iDeck builds on Madeira to run Windows Steam and compatible PC games locally on iOS and iPadOS.")
+            MadeiraCredit(name: "Will Faust", handle: "willfaust", role: "Created Madeira")
+            MadeiraCredit(name: "Nick", handle: "125hz", role: "32-bit game support, the game library and Madeira Dock")
+            MadeiraCredit(name: "Jfishin", handle: "Jfishin", role: "The original native Steam sign-in, library and downloads")
+            MadeiraCredit(name: "Jesse", handle: "JesseLovelace", role: "Steam Cloud saves, faster game launches, and fixes that let more games run")
+            MadeiraCredit(name: "Dan Perks", handle: "danperks", role: "In-app JIT without StikDebug, and pairing without a computer")
+            MadeiraCredit(name: "bahacan16", handle: "bahacan16", role: "Direct3D 12 and DXMT fixes, game launcher windows, per-game settings, PlayStation controllers, and save backups")
+            MadeiraCredit(name: "spitefulowl", handle: "spitefulowl", role: "Wine and FEX runtime fixes, DXMT texture and memory fixes, audio, the swap tier, and library launch options")
+            MadeiraCredit(name: "meshoklv", handle: "meshoklv", role: "Controller fixes for games that ship their own XInput or need focus, touch taps that stay off the mouse, and a crash-guard fix")
+            MadeiraCredit(name: "TheHadesc", handle: "TheHadesc", role: "Madeira Dock starts for games whose Steam launch entries do not start at zero, and a touch gamepad that survives the in-game keyboard")
+        } header: { Text("Credits") } footer: {
+            Text("Madeira is built on Wine, FEX-Emu, DXMT by Feifan He (3Shain) with the Direct3D 9 frontend by David Acevedo (dacevedo12), rpmalloc by Mattias Jansson, StikDebug, StikJIT and idevice. Thank you to everyone who contributes to these projects.")
         }
-        .navigationTitle("Credits")
-        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -2597,7 +2593,7 @@ struct LibraryView: View {
     @State private var browser = false
     @State private var selected: LibraryEntry?
     @State private var search = ""
-    /// The Settings tab's own search text, kept apart from the library's.
+    /// The Settings page's own search text, kept apart from the library's.
     @State private var settingsSearch = ""
     @State private var settingsPage: LibrarySettingsPage? = .runtime
     @State private var settingsColumns: NavigationSplitViewVisibility = .all
@@ -2672,7 +2668,7 @@ struct LibraryView: View {
         navigation
         .safeAreaInset(edge: .bottom) {
             if controller.connected {
-                Label("\(controller.name) · A Select · B Back · LB/RB Tabs", systemImage: "gamecontroller.fill")
+                Label("\(controller.name) · A Select · B Back · LB/RB Library/Settings", systemImage: "gamecontroller.fill")
                     .font(.caption).padding(8).frame(maxWidth: .infinity).background(.ultraThinMaterial)
             }
         }
@@ -2758,21 +2754,8 @@ struct LibraryView: View {
             updateMenuContext()
         }
     }
-    @ToolbarContentBuilder private var sectionSwitcher: some ToolbarContent {
-        ToolbarItem(placement: .principal) {
-            Picker("Section", selection: Binding(get: { tab }, set: { switchTab(to: $0) })) {
-                Label("Library", systemImage: "square.grid.2x2.fill").tag(0)
-                Label("Settings", systemImage: "gearshape.fill").tag(1)
-            }
-            .pickerStyle(.segmented)
-            .labelStyle(.iconOnly)
-            .fixedSize()
-            .accessibilityIdentifier("library-section-switcher")
-        }
-    }
     private var padNavigation: some View {
-        // One split view owns the iPad's top row. A TabView around a split view
-        // gives its sidebar another navigation row beneath the tab bar.
+        // Keep one split view so the library and settings share a navigation row.
         NavigationSplitView(columnVisibility: Binding(get: {
             tab == 0 ? .detailOnly : settingsColumns
         }, set: { if tab == 1 { settingsColumns = $0 } })) {
@@ -2781,7 +2764,7 @@ struct LibraryView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .navigationSplitViewColumnWidth(min: 320, ideal: 340, max: 380)
                 .toolbar(removing: .sidebarToggle)
-                .toolbar { LibraryAppHeader(); settingsToolbar }
+                .toolbar { LibraryAppHeader() }
         } detail: {
             NavigationStack(path: $settingsPath) {
                 Group {
@@ -2796,6 +2779,7 @@ struct LibraryView: View {
                         settingsSelection
                             .navigationTitle("")
                             .toolbar {
+                                settingsToolbar
                                 ToolbarItem(placement: .topBarTrailing) {
                                     Button {
                                         settingsColumns = settingsColumns == .detailOnly ? .all : .detailOnly
@@ -2808,60 +2792,43 @@ struct LibraryView: View {
                     }
                 }
                 .toolbar(removing: .sidebarToggle)
-                .toolbar { sectionSwitcher }
                 .navigationBarTitleDisplayMode(.inline)
             }
         }
         .navigationSplitViewStyle(.balanced)
     }
     private var phoneNavigation: some View {
-        // Compact layouts retain the system bottom tab bar and pushed settings pages.
-        TabView(selection: Binding(get: { tab }, set: { switchTab(to: $0) })) {
-            NavigationStack {
-                library
-                    .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
-                    .searchable(text: $search, prompt: "Search your library")
-                    .navigationTitle("")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        LibraryAppHeader()
-                        libraryToolbar
-                    }
-                    .toolbarBackground(.regularMaterial, for: .navigationBar)
-                    .toolbarBackground({
-                        #if compiler(>=6.2)
-                        if #available(iOS 26.0, *) { return Visibility.automatic }
-                        #endif
-                        return Visibility.visible
-                    }(), for: .navigationBar)
+        Group {
+            if tab == 0 {
+                NavigationStack {
+                    library
+                        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+                        .searchable(text: $search, prompt: "Search your library")
+                        .navigationTitle("")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            LibraryAppHeader()
+                            libraryToolbar
+                        }
+                        .toolbarBackground(.regularMaterial, for: .navigationBar)
+                        .toolbarBackground({
+                            #if compiler(>=6.2)
+                            if #available(iOS 26.0, *) { return Visibility.automatic }
+                            #endif
+                            return Visibility.visible
+                        }(), for: .navigationBar)
+                }
+            } else {
+                settings
             }
-            .tabItem { Image(systemName: "square.grid.2x2.fill").accessibilityLabel("Library") }
-            .tag(0)
-            settings
-                .tabItem { Image(systemName: "gearshape.fill").accessibilityLabel("Settings") }
-                .tag(1)
         }
     }
     @ToolbarContentBuilder private var libraryToolbar: some ToolbarContent {
-        if IDeckState.enabled {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        ideck.bigPictureMode = false
-                        ideckAdvanced = false
-                    } label: {
-                        Label("Steam Launcher", systemImage: "gamecontroller")
-                    }
-                    Button {
-                        ideck.bigPictureMode = true
-                        ideckAdvanced = false
-                    } label: {
-                        Label("Steam Big Picture Mode", systemImage: "gamecontroller.fill")
-                    }
-                } label: {
-                    Label("Steam Launcher", systemImage: "gamecontroller")
-                }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { switchTab(to: 1) } label: {
+                Label("Settings", systemImage: "gearshape")
             }
+            .accessibilityIdentifier("library-settings")
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
@@ -2883,19 +2850,19 @@ struct LibraryView: View {
                     Label("Recently added", systemImage: "plus").tag("added")
                     Label("Folder size", systemImage: "internaldrive").tag("size")
                 }
-            } label: { Label("Library options", systemImage: "line.3.horizontal.decrease") }
+            } label: { Label("Sort and Layout", systemImage: "line.3.horizontal.decrease") }
+            .accessibilityIdentifier("library-sort")
         }
-        ToolbarItem(placement: .topBarTrailing) { Button { browser = true } label: { Label("Add executable", systemImage: "plus") } }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { browser = true } label: { Label("Add executable", systemImage: "plus") }
+                .accessibilityIdentifier("library-add")
+        }
     }
     @ToolbarContentBuilder private var settingsToolbar: some ToolbarContent {
         ToolbarItem(placement: .topBarTrailing) {
-            Button(action: enableJIT) {
-                HStack(spacing: 6) {
-                    Text("Enable JIT")
-                    Image(systemName: "bolt.fill").accessibilityHidden(true)
-                }
-            }
-            .disabled(jitState.enabled)
+            Button("Done") { switchTab(to: 0) }
+                .accessibilityHint("Return to the library")
+                .accessibilityIdentifier("settings-done")
         }
     }
     private func switchTab(to newTab: Int) {
@@ -2966,6 +2933,7 @@ struct LibraryView: View {
             NavigationStack(path: $settingsPath) {
                 settingsSelection
                 .toolbar(removing: .sidebarToggle)
+                .toolbar { settingsToolbar }
             }
         }
         .navigationSplitViewStyle(.balanced)
@@ -3050,11 +3018,7 @@ struct LibraryView: View {
                         .foregroundStyle(.secondary)
                     Link("Project on GitHub", destination: URL(string: "https://github.com/LxnChan/iDeck")!)
                 }
-                Section {
-                    NavigationLink { LibraryCreditsView() } label: {
-                        Label("Credits", systemImage: "person.2.fill")
-                    }
-                }
+                LibraryCreditsSection()
             }
         }
         .navigationTitle(page.title)
