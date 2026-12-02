@@ -2290,6 +2290,15 @@ void free_window_handle( struct window *win )
     detach_window_thread( win );
 
     if (win->parent) set_parent_window( win, NULL );
+#ifdef WINE_IOS
+    /* Process termination can bypass the client's pDestroyWindow callback.
+     * Retire its native layers before the server recycles this user handle.
+     * The hook only queues compositor work and never calls back into Wine. */
+    {
+        extern void winios_server_destroy_window( unsigned int handle ) __attribute__((weak));
+        if (winios_server_destroy_window) winios_server_destroy_window( win->handle );
+    }
+#endif
     free_user_handle( win->handle );
     win->handle = 0;
     release_object( win );

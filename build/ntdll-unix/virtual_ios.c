@@ -27782,6 +27782,17 @@ static NTSTATUS ios_steam_ui_steer_allocate( void **ret, SIZE_T *size_ptr, ULONG
     return status;
 }
 
+/* A failed fixed reservation below the advertised address limit must stay a
+ * failure. MSYS/Cygwin commits the original address even if a reserve returns
+ * another one. Keep the existing ASLR retry only for out-of-range hints or an
+ * explicitly enabled compatibility layout; never relocate committed data. */
+static int ios_hinted_reserve_can_retry( ULONG_PTR hint, SIZE_T size, ULONG type,
+                                       ULONG_PTR limit, int relaxed )
+{
+    return hint && size >= 0x40000000 && (type & MEM_RESERVE) && !(type & MEM_COMMIT) &&
+           (relaxed || hint >= limit);
+}
+
 NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
                                          SIZE_T *size_ptr, ULONG type, ULONG protect )
 {
@@ -28411,15 +28422,10 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
                              NtCurrentTeb() ? (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread : 0,
                              protect, (unsigned long long)(gb_total >> 20) );
             }
-            /* task#29 CEF plan C: a HINTED jumbo reserve that fails placement
-             * is retried as kernel-pick. Windows semantics say fail on
-             * conflict, but PartitionAlloc-style callers use the returned
-             * pointer (the hint is just ASLR seasoning) and its hints are
-             * 47-bit randoms that can never fit under the iOS 512GB VA
-             * ceiling. Serving from wherever we have room lets PA take its
-             * aligned pool from the top hole instead of dying in the 32GB
-             * fallback. Jumbo-only, loudly logged. */
-            if (st && *ret && *size_ptr >= 0x40000000 && (type & MEM_RESERVE))
+            /* Compatibility retry for speculative ASLR hints. In-range fixed
+             * addresses retain the original placement error by default. */
+            if (st && ios_hinted_reserve_can_retry( (ULONG_PTR)*ret, *size_ptr, type,
+                                                   (ULONG_PTR)user_space_limit, ios_sc_cef_enabled() ))
             {
                 void *hint = *ret;
                 void *pick = NULL;

@@ -1,0 +1,70 @@
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2961,6 +2961,13 @@
+     else
+         drive->letter = 'a' + letter;
+
++#ifdef WINE_IOS
++    /* There is no mountmgr driver in the embedded runtime. Opening its device
++     * can succeed while its IOCTL remains pending forever. Let the callers
++     * use the host filesystem and prefix metadata without issuing that I/O. */
++    return STATUS_NOT_SUPPORTED;
++#endif
++
+     init_unicode_string( &string, MOUNTMGR_DEVICE_NAME );
+     InitializeObjectAttributes( &attr, &string, 0, NULL, NULL );
+     status = server_open_file_object( &mountmgr, GENERIC_READ | SYNCHRONIZE, &attr,
+@@ -5753,22 +5760,20 @@
+
+ #ifdef WINE_IOS
+ /***********************************************************************
+- *           ios_wow_volume_serial
++ *           ios_volume_serial
+  *
+- * iOS-Madeira: a volume serial for a WoW64 caller on a host without a mount
+- * manager, where FileFsVolumeInformation otherwise fails with
+- * STATUS_NOT_IMPLEMENTED (and GetVolumeInformation with it) and
+- * FileIdInformation reports serial 0.  32-bit installers and programs of that
+- * era commonly insist on a serial.
++ * A volume serial for all callers on an iOS host without a mount manager.
++ * FileFsVolumeInformation and FileIdInformation use the same prefix value,
++ * including native ARM64, ARM64EC, x64, and WoW64 callers.
+  *
+  * The value is random, generated once per prefix and stored in
+  * $WINEPREFIX/.madeira-volume-serial, so it is stable across relaunches and
+  * app updates and never derived from container paths.  The drive letter is
+  * mixed in so that two drive letters get different serials.  0 and ~0 are
+- * never returned.  64-bit callers never get here: they keep upstream's
+- * answers exactly.
++ * never returned. Existing prefixes retain the serial previously used by
++ * their WoW64 applications.
+  */
+-static DWORD ios_wow_volume_serial( WCHAR letter )
++static DWORD ios_volume_serial( WCHAR letter )
+ {
+     static DWORD prefix_serial;
+     DWORD base = __atomic_load_n( &prefix_serial, __ATOMIC_RELAXED ), h;
+@@ -6066,8 +6071,8 @@
+             if (!get_mountmgr_fs_info( handle, fd, &drive, sizeof(drive) ))
+                 info->VolumeSerialNumber = drive.serial;
+ #ifdef WINE_IOS
+-            else if (NtCurrentTeb()->WowTebOffset)   /* WoW64 callers only, see ios_wow_volume_serial */
+-                info->VolumeSerialNumber = ios_wow_volume_serial( drive.letter );
++            else   /* The embedded runtime has no mount manager. */
++                info->VolumeSerialNumber = ios_volume_serial( drive.letter );
+ #endif
+             memset( &info->FileId, 0, sizeof(info->FileId) );
+             *(ULONGLONG *)&info->FileId = st.st_ino;
+@@ -9033,9 +9038,9 @@
+         if (get_mountmgr_fs_info( handle, fd, drive, sizeof(data) ))
+         {
+ #ifdef WINE_IOS
+-            /* WoW64 callers only (see ios_wow_volume_serial): a prefix-stored
+-             * serial and an empty label instead of STATUS_NOT_IMPLEMENTED. */
+-            if (NtCurrentTeb()->WowTebOffset && (info->VolumeSerialNumber = ios_wow_volume_serial( drive->letter )))
++            /* Use the same stable serial as FileIdInformation for every
++             * caller. An empty volume label is valid Windows behavior. */
++            if ((info->VolumeSerialNumber = ios_volume_serial( drive->letter )))
+             {
+                 info->VolumeCreationTime.QuadPart = 0;
+                 info->VolumeLabelLength = 0;

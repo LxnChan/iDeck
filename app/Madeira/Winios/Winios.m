@@ -706,6 +706,13 @@ void winios_pDestroyWindow(HWND hwnd) {
     winios_remove_layer(hwnd);
 }
 
+/* The embedded server also frees windows when a process exits without client
+ * teardown. Use the same idempotent native cleanup for every application.
+ * This hook runs on the server thread and must not query Wine or wait for UI. */
+void winios_server_destroy_window(unsigned int handle) {
+    winios_pDestroyWindow((HWND)(uintptr_t)handle);
+}
+
 UINT winios_pShowWindow(HWND hwnd, INT cmd, RECT *rect, UINT swp) {
     /* ml528 (#86 VARIANCE): the sentinel for "we did not override the swp
      * flags" is ~0, NOT 0. This returned 0 — and 0 is a perfectly valid flag

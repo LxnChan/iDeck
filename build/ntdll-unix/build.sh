@@ -6,6 +6,7 @@ REPO_ROOT="$(cd "$BUILD_DIR/../.." && pwd)"
 WINE_SRC="$REPO_ROOT/wine"
 WINE_BUILD="$WINE_SRC/build-macos"
 python3 "$REPO_ROOT/build/wine-pe/apply-loader-patches.py"
+python3 "$BUILD_DIR/apply-file-patches.py"
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 OBJ_DIR="$BUILD_DIR/obj"
 APP_LIB="$REPO_ROOT/app/Madeira/libntdll_unix.a"
