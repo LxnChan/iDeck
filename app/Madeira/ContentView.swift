@@ -1396,7 +1396,9 @@ struct ContentView: View {
         case unavailable
     }
 
-    var body: some View {
+    // Keep the frontend, presentations, and lifecycle modifiers in separate
+    // expressions so SwiftUI can type-check each part independently.
+    private var frontend: some View {
         // The library owns a navigation container in each tab, including its settings split view.
         Group {
             if library.enabled && library.current == nil && !(IDeckState.enabled && (ideck.running || !ideckAdvanced)) {
@@ -1428,6 +1430,14 @@ struct ContentView: View {
                     .toolbarBackground(library.enabled && !Self.systemScrollEdge ? .visible : .automatic, for: .navigationBar)
                 }
             }
+        }
+    }
+
+    private var presentedFrontend: some View {
+        frontend
+        .jitFailureAlert()
+        .onChange(of: jitCoordinator.enableFailureMessage) { _, message in
+            if message != nil { devSheet = nil }
         }
         .steamCompatibilityAlert($library.compatibilityPrompt)
         .onChange(of: library.compatibilityPrompt != nil) { _, showing in
@@ -1492,6 +1502,10 @@ struct ContentView: View {
                 cloudSheetPresented = false
             }
         }
+    }
+
+    var body: some View {
+        presentedFrontend
         // Stop the optional directory warmup for every game/Steam session.
         .onChange(of: library.current != nil || ideck.running, initial: true) { _, active in
             SteamCMDirectoryWarmup.shared.sessionChanged(active: active)
@@ -2643,7 +2657,7 @@ struct ContentView: View {
             logStore.log(String(format: "[jit-signing] get-task-allow is missing (cs-flags=0x%x): no debugger can attach to this copy, "
                                 + "so JIT cannot be enabled. Reinstall Madeira with a development certificate.",
                                 SigningStatus.current.flags), level: .error)
-            if library.enabled { library.error = SigningStatus.notDebuggableMessage }
+            jitCoordinator.enableFailureMessage = SigningStatus.notDebuggableMessage
             launchAfterJITEnded(started: false)
             return
         }
@@ -2665,7 +2679,7 @@ struct ContentView: View {
                 }
                 jitStatus = .unavailable
                 logStore.log("Failed to enable JIT: \(failure.localizedDescription)", level: .error)
-                if library.enabled { library.error = failure.localizedDescription }
+                jitCoordinator.enableFailureMessage = failure.localizedDescription
             }
         }
     }

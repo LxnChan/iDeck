@@ -2664,6 +2664,12 @@ struct LibraryView: View {
             }
         }
         // Presentations belong to the stable navigation container, including Settings.
+        .onChange(of: jit.enableFailureMessage) { _, message in
+            if message != nil {
+                selected = nil
+                settingsSheet = nil
+            }
+        }
         .alert(jitProblem == nil && jitDDIProblem == nil && !jitServiceProblem ? "Library" : "Couldn't Enable JIT",
                isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             if let jitProblem { jitConnectionActions(jitProblem, retry: enableJIT) { model.error = nil } }
