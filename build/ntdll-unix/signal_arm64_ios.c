@@ -1489,6 +1489,508 @@ static int ios_mach_emulate_cas(uint32_t insn, uintptr_t rw_addr, uint64_t gpr[2
     return 1;
 }
 
+static inline uint64_t ios_mach_read_base(const arm_thread_state64_t *st, int rn)
+{
+    if (rn < 29) return st->__x[rn];
+    if (rn == 29) return st->__fp;
+    if (rn == 30) return st->__lr;
+    return st->__sp;
+}
+
+static inline void ios_mach_write_base(arm_thread_state64_t *st, int rn, uint64_t val)
+{
+    if (rn < 29) st->__x[rn] = val;
+    else if (rn == 29) st->__fp = val;
+    else if (rn == 30) st->__lr = val;
+    else st->__sp = val;
+}
+
+static inline uint64_t ios_mach_read_src(const arm_thread_state64_t *st, int r)
+{
+    if (r < 29) return st->__x[r];
+    if (r == 29) return st->__fp;
+    if (r == 30) return st->__lr;
+    return 0;
+}
+
+static inline void ios_mach_write_dst(arm_thread_state64_t *st, int r, uint64_t val)
+{
+    if (r < 29) st->__x[r] = val;
+    else if (r == 29) st->__fp = val;
+    else if (r == 30) st->__lr = val;
+}
+
+/* Verify that a non-alias chunk adjacent to an RX alias page is physically
+ * writable data (never PROT_NONE, RO, or executable) before direct memcpy. */
+static int ios_mach_direct_rw_ok(uintptr_t addr, unsigned len)
+{
+    mach_vm_address_t ra = (mach_vm_address_t)addr;
+    mach_vm_size_t rs = 0;
+    vm_region_basic_info_data_64_t bi;
+    mach_msg_type_number_t bc = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &ra, &rs,
+                                      VM_REGION_BASIC_INFO_64,
+                                      (vm_region_info_t)&bi, &bc, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+    if (kr != KERN_SUCCESS) return 0;
+    if (ra > (mach_vm_address_t)addr) return 0;
+    if (rs < len || (mach_vm_address_t)addr - ra > rs - len) return 0;
+    return (bi.protection & VM_PROT_WRITE) && !(bi.protection & VM_PROT_EXECUTE);
+}
+
+/* Resolve a single-host-page chunk [addr, addr+len) to its writable destination.
+ * Adjacent 16 KB guest anon-RWX pages are frequently allocated at non-contiguous
+ * pool offsets (e.g. a DLL loaded between page commits), so every 16 KB chunk
+ * must look up its own RW alias rather than overflowing past the first page. */
+static int ios_mach_alias_resolve_chunk(uintptr_t addr, unsigned len,
+                                        uintptr_t rx, uintptr_t rw, size_t sz,
+                                        uintptr_t *out_rw, int *out_is_native)
+{
+    extern uintptr_t ios_jit_anon_alias_lookup(uintptr_t fault_addr);
+    if (!len) return 0;
+    if (rx && rw && sz)
+    {
+        if (ios_jit_low_contains(addr))
+        {
+            if (ios_jit_low_size_global >= len &&
+                addr - ios_jit_low_rx_global <= ios_jit_low_size_global - len)
+            {
+                *out_rw = rw + (addr - rx);
+                *out_is_native = 1;
+                return 1;
+            }
+            return 0;
+        }
+        if (addr >= rx && addr < rx + sz)
+        {
+            if (sz >= len && addr - rx <= sz - len)
+            {
+                *out_rw = rw + (addr - rx);
+                *out_is_native = 1;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    {
+        uintptr_t a0 = ios_jit_anon_alias_lookup(addr);
+        if (a0)
+        {
+            if (len == 1 || ios_jit_anon_alias_lookup(addr + len - 1) == a0 + len - 1)
+            {
+                *out_rw = a0;
+                *out_is_native = 0;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    if (ios_mach_alias_store_allowed(0, addr) && ios_mach_direct_rw_ok(addr, len))
+    {
+        *out_rw = addr;
+        *out_is_native = 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* Atomically validate and commit a non-atomic store span [ea, ea+bytes) across
+ * 16 KB host-page boundaries and 4 KB logical protection boundaries. Writes no
+ * bytes on refusal, and reports the first denied/unmapped address. */
+static int ios_mach_alias_write_span(uintptr_t ea, unsigned bytes, uintptr_t fault_addr,
+                                     const void *src, int is_release,
+                                     uintptr_t rx, uintptr_t rw, size_t sz,
+                                     uintptr_t *denied_addr_out)
+{
+    uintptr_t part_va[2], part_rw[2];
+    unsigned part_len[2], parts = 0, done = 0, p, off;
+    int part_native[2];
+
+    if (!bytes || bytes > 32u) return 0;
+    if (ea > ~(uintptr_t)0 - (bytes - 1u)) return 0;
+    if (fault_addr < ea || fault_addr - ea >= bytes) return 0;
+
+    while (done < bytes && parts < 2u)
+    {
+        uintptr_t a = ea + done;
+        unsigned len = bytes - done;
+        unsigned room = 0x4000u - (unsigned)(a & 0x3fffu);
+        if (len > room) len = room;
+        if (!ios_mach_alias_resolve_chunk(a, len, rx, rw, sz,
+                                          &part_rw[parts], &part_native[parts]))
+        {
+            if (denied_addr_out) *denied_addr_out = a;
+            return 0;
+        }
+        part_va[parts] = a;
+        part_len[parts] = len;
+        parts++;
+        done += len;
+    }
+    if (done != bytes) return 0;
+
+    for (p = 0; p < parts; p++)
+    {
+        uintptr_t cur, end;
+        if (part_native[p]) continue;
+        cur = part_va[p];
+        end = cur + part_len[p];
+        while (cur < end)
+        {
+            uintptr_t next_pg;
+            if (!ios_mach_alias_store_allowed(0, cur))
+            {
+                if (denied_addr_out) *denied_addr_out = cur;
+                return 0;
+            }
+            next_pg = (cur + 0x1000u) & ~(uintptr_t)0xfffu;
+            if (next_pg <= cur) break;
+            cur = next_pg;
+        }
+    }
+
+    if (is_release) __atomic_thread_fence(__ATOMIC_RELEASE);
+    for (p = 0, off = 0; p < parts; off += part_len[p], p++)
+        memcpy((void *)part_rw[p], (const uint8_t *)src + off, part_len[p]);
+    return 1;
+}
+
+/* Decode and emulate all non-atomic GPR and SIMD&FP store instructions across
+ * arbitrary 4 KB / 16 KB alias boundaries. Reconstructs the true effective
+ * address from Rn so cross-page faults never shift or overflow into adjacent
+ * pool slots. Writeback occurs only after the entire store commits. */
+static int ios_mach_emulate_plain_store(uint32_t insn, uintptr_t fault_addr,
+                                        arm_thread_state64_t *state,
+                                        const arm_neon_state64_t *neon_state, int have_neon,
+                                        uintptr_t rx, uintptr_t rw, size_t sz,
+                                        uintptr_t *denied_addr_out,
+                                        uintptr_t *note_end_out,
+                                        int *decoded_out)
+{
+    uint8_t src[32];
+    uintptr_t ea = 0;
+    uint64_t wb_val = 0;
+    unsigned bytes = 0;
+    int rn = (int)((insn >> 5) & 31u);
+    int rt = (int)(insn & 31u);
+    int wb = 0, is_release = 0;
+
+    if (decoded_out) *decoded_out = 0;
+
+    /* GPR STR/STRB/STRH (unsigned imm12): size 111 0 01 00 imm12 Rn Rt */
+    if ((insn & 0x3fc00000u) == 0x39000000u)
+    {
+        unsigned size = insn >> 30;
+        uint64_t imm12 = (insn >> 10) & 0xfffu;
+        uint64_t val = ios_mach_read_src(state, rt);
+        bytes = 1u << size;
+        ea = (uintptr_t)(ios_mach_read_base(state, rn) + (imm12 << size));
+        memcpy(src, &val, bytes);
+    }
+    /* GPR STUR/STR (imm9 unscaled, post-index, pre-index):
+     * size 111 0 00 00 0 imm9 mode Rn Rt (mode 0=unscaled, 1=post, 3=pre) */
+    else if ((insn & 0x3fe00000u) == 0x38000000u && ((insn >> 10) & 3u) != 2u)
+    {
+        unsigned size = insn >> 30;
+        unsigned mode = (insn >> 10) & 3u;
+        int64_t imm9 = (int64_t)((insn >> 12) & 0x1ffu);
+        uint64_t base = ios_mach_read_base(state, rn);
+        uint64_t val = ios_mach_read_src(state, rt);
+        if (imm9 & 0x100) imm9 -= 0x200;
+        bytes = 1u << size;
+        ea = (uintptr_t)(mode == 1u ? base : base + (uint64_t)imm9);
+        wb = (mode == 1u || mode == 3u);
+        wb_val = base + (uint64_t)imm9;
+        memcpy(src, &val, bytes);
+    }
+    /* GPR STR/STRB/STRH (register offset): size 111 0 00 00 1 Rm opt S 10 Rn Rt */
+    else if ((insn & 0x3fe00c00u) == 0x38200800u)
+    {
+        unsigned size = insn >> 30;
+        unsigned option = (insn >> 13) & 7u;
+        int rm = (int)((insn >> 16) & 31u);
+        if (option & 2u)
+        {
+            uint64_t off = ios_mach_read_src(state, rm);
+            uint64_t val = ios_mach_read_src(state, rt);
+            if (option == 2u) off = (uint32_t)off;
+            else if (option == 6u) off = (uint64_t)(int64_t)(int32_t)off;
+            if (insn & 0x1000u) off <<= size;
+            bytes = 1u << size;
+            ea = (uintptr_t)(ios_mach_read_base(state, rn) + off);
+            memcpy(src, &val, bytes);
+        }
+    }
+    /* GPR STLURB/STLURH/STLUR (FEAT_LRCPC2 unscaled store-release):
+     * size 01 1001 00 0 imm9 00 Rn Rt */
+    else if ((insn & 0x3fe00c00u) == 0x19000000u)
+    {
+        unsigned size = insn >> 30;
+        int64_t imm9 = (int64_t)((insn >> 12) & 0x1ffu);
+        uint64_t val = ios_mach_read_src(state, rt);
+        if (imm9 & 0x100) imm9 -= 0x200;
+        bytes = 1u << size;
+        ea = (uintptr_t)(ios_mach_read_base(state, rn) + (uint64_t)imm9);
+        is_release = 1;
+        memcpy(src, &val, bytes);
+    }
+    /* GPR STP/STNP (32/64-bit, all 4 modes): sf 0 101 0 0 mode 0 imm7 Rt2 Rn Rt */
+    else if ((insn & 0x7e400000u) == 0x28000000u)
+    {
+        unsigned mode = (insn >> 23) & 3u;
+        unsigned elem = (insn >> 31) ? 8u : 4u;
+        int rt2 = (int)((insn >> 10) & 31u);
+        int64_t imm7 = (int64_t)((insn >> 15) & 0x7fu);
+        uint64_t base = ios_mach_read_base(state, rn);
+        uint64_t v0 = ios_mach_read_src(state, rt);
+        uint64_t v1 = ios_mach_read_src(state, rt2);
+        int64_t off;
+        if (imm7 & 0x40) imm7 -= 0x80;
+        off = imm7 * (int64_t)elem;
+        bytes = 2u * elem;
+        ea = (uintptr_t)(mode == 1u ? base : base + (uint64_t)off);
+        wb = (mode == 1u || mode == 3u);
+        wb_val = base + (uint64_t)off;
+        memcpy(src, &v0, elem);
+        memcpy(src + elem, &v1, elem);
+    }
+    /* SIMD&FP STR (unsigned imm12, B/H/S/D/Q): size 111 1 01 opc1 0 imm12 Rn Rt */
+    else if (have_neon && (insn & 0x3f400000u) == 0x3d000000u)
+    {
+        unsigned size = insn >> 30;
+        unsigned opc1 = (insn >> 23) & 1u;
+        unsigned b = opc1 ? (size == 0u ? 16u : 0u) : (1u << size);
+        if (b)
+        {
+            unsigned scale = opc1 ? 4u : size;
+            uint64_t imm12 = (insn >> 10) & 0xfffu;
+            bytes = b;
+            ea = (uintptr_t)(ios_mach_read_base(state, rn) + (imm12 << scale));
+            memcpy(src, &neon_state->__v[rt], bytes);
+        }
+    }
+    /* SIMD&FP STUR/STR (imm9 unscaled, post-index, pre-index, B/H/S/D/Q):
+     * size 111 1 00 opc1 0 0 imm9 mode Rn Rt (mode != 2) */
+    else if (have_neon && (insn & 0x3f600000u) == 0x3c000000u && ((insn >> 10) & 3u) != 2u)
+    {
+        unsigned size = insn >> 30;
+        unsigned opc1 = (insn >> 23) & 1u;
+        unsigned b = opc1 ? (size == 0u ? 16u : 0u) : (1u << size);
+        if (b)
+        {
+            unsigned mode = (insn >> 10) & 3u;
+            int64_t imm9 = (int64_t)((insn >> 12) & 0x1ffu);
+            uint64_t base = ios_mach_read_base(state, rn);
+            if (imm9 & 0x100) imm9 -= 0x200;
+            bytes = b;
+            ea = (uintptr_t)(mode == 1u ? base : base + (uint64_t)imm9);
+            wb = (mode == 1u || mode == 3u);
+            wb_val = base + (uint64_t)imm9;
+            memcpy(src, &neon_state->__v[rt], bytes);
+        }
+    }
+    /* SIMD&FP STR (register offset, B/H/S/D/Q): size 111 1 00 opc1 0 1 Rm opt S 10 Rn Rt */
+    else if (have_neon && (insn & 0x3f600c00u) == 0x3c200800u)
+    {
+        unsigned size = insn >> 30;
+        unsigned opc1 = (insn >> 23) & 1u;
+        unsigned b = opc1 ? (size == 0u ? 16u : 0u) : (1u << size);
+        unsigned option = (insn >> 13) & 7u;
+        if (b && (option & 2u))
+        {
+            int rm = (int)((insn >> 16) & 31u);
+            unsigned scale = opc1 ? 4u : size;
+            uint64_t off = ios_mach_read_src(state, rm);
+            if (option == 2u) off = (uint32_t)off;
+            else if (option == 6u) off = (uint64_t)(int64_t)(int32_t)off;
+            if (insn & 0x1000u) off <<= scale;
+            bytes = b;
+            ea = (uintptr_t)(ios_mach_read_base(state, rn) + off);
+            memcpy(src, &neon_state->__v[rt], bytes);
+        }
+    }
+    /* SIMD&FP STP/STNP (S/D/Q pairs, all 4 modes): opc 101 1 0 mode 0 imm7 Rt2 Rn Rt */
+    else if (have_neon && (insn & 0x3e400000u) == 0x2c000000u && (insn >> 30) != 3u)
+    {
+        unsigned opc = insn >> 30;
+        unsigned mode = (insn >> 23) & 3u;
+        unsigned elem = 4u << opc;
+        int rt2 = (int)((insn >> 10) & 31u);
+        int64_t imm7 = (int64_t)((insn >> 15) & 0x7fu);
+        uint64_t base = ios_mach_read_base(state, rn);
+        int64_t off;
+        if (imm7 & 0x40) imm7 -= 0x80;
+        off = imm7 * (int64_t)elem;
+        bytes = 2u * elem;
+        ea = (uintptr_t)(mode == 1u ? base : base + (uint64_t)off);
+        wb = (mode == 1u || mode == 3u);
+        wb_val = base + (uint64_t)off;
+        memcpy(src, &neon_state->__v[rt], elem);
+        memcpy(src + elem, &neon_state->__v[rt2], elem);
+    }
+
+    if (!bytes) return 0;
+    if (decoded_out) *decoded_out = 1;
+
+    if (!ios_mach_alias_write_span(ea, bytes, fault_addr, src, is_release,
+                                   rx, rw, sz, denied_addr_out))
+        return 0;
+
+    if (wb) ios_mach_write_base(state, rn, wb_val);
+    if (note_end_out) *note_end_out = ea + bytes - 1u;
+    return 1;
+}
+
+/* Signal-safe LSE atomic RMW emulator for LDADD/LDCLR/LDEOR/LDSET and
+ * LDSMAX/LDSMIN/LDUMAX/LDUMIN (and their ST* aliases when Rt == 31).
+ * Caller verifies logical write permission, alignment, and alias coverage. */
+static int ios_mach_emulate_lse_atomic(uint32_t insn, uintptr_t rw_addr,
+                                       arm_thread_state64_t *state)
+{
+    unsigned size, width, opc;
+    int rs, rt;
+    uint64_t val, old = 0;
+
+    if ((insn & 0x3f208c00u) != 0x38200000u) return 0;
+    size = insn >> 30;
+    width = 1u << size;
+    rs = (int)((insn >> 16) & 31u);
+    opc = (insn >> 12) & 7u;
+    rt = (int)(insn & 31u);
+    if (!rw_addr || (rw_addr & (width - 1u))) return 0;
+    val = ios_mach_read_src(state, rs);
+
+    switch (width)
+    {
+    case 1:
+    {
+        uint8_t *p = (uint8_t *)rw_addr;
+        uint8_t v = (uint8_t)val, cur;
+        switch (opc)
+        {
+        case 0: old = __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); break;
+        case 1: old = __atomic_fetch_and(p, (uint8_t)~v, __ATOMIC_SEQ_CST); break;
+        case 2: old = __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST); break;
+        case 3: old = __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); break;
+        default:
+            cur = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+            for (;;)
+            {
+                uint8_t next = (opc == 4) ? ((int8_t)v > (int8_t)cur ? v : cur)
+                             : (opc == 5) ? ((int8_t)v < (int8_t)cur ? v : cur)
+                             : (opc == 6) ? (v > cur ? v : cur)
+                                          : (v < cur ? v : cur);
+                if (__atomic_compare_exchange_n(p, &cur, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                { old = cur; break; }
+            }
+            break;
+        }
+        break;
+    }
+    case 2:
+    {
+        uint16_t *p = (uint16_t *)rw_addr;
+        uint16_t v = (uint16_t)val, cur;
+        switch (opc)
+        {
+        case 0: old = __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); break;
+        case 1: old = __atomic_fetch_and(p, (uint16_t)~v, __ATOMIC_SEQ_CST); break;
+        case 2: old = __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST); break;
+        case 3: old = __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); break;
+        default:
+            cur = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+            for (;;)
+            {
+                uint16_t next = (opc == 4) ? ((int16_t)v > (int16_t)cur ? v : cur)
+                              : (opc == 5) ? ((int16_t)v < (int16_t)cur ? v : cur)
+                              : (opc == 6) ? (v > cur ? v : cur)
+                                           : (v < cur ? v : cur);
+                if (__atomic_compare_exchange_n(p, &cur, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                { old = cur; break; }
+            }
+            break;
+        }
+        break;
+    }
+    case 4:
+    {
+        uint32_t *p = (uint32_t *)rw_addr;
+        uint32_t v = (uint32_t)val, cur;
+        switch (opc)
+        {
+        case 0: old = __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); break;
+        case 1: old = __atomic_fetch_and(p, ~v, __ATOMIC_SEQ_CST); break;
+        case 2: old = __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST); break;
+        case 3: old = __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); break;
+        default:
+            cur = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+            for (;;)
+            {
+                uint32_t next = (opc == 4) ? ((int32_t)v > (int32_t)cur ? v : cur)
+                              : (opc == 5) ? ((int32_t)v < (int32_t)cur ? v : cur)
+                              : (opc == 6) ? (v > cur ? v : cur)
+                                           : (v < cur ? v : cur);
+                if (__atomic_compare_exchange_n(p, &cur, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                { old = cur; break; }
+            }
+            break;
+        }
+        break;
+    }
+    default:
+    {
+        uint64_t *p = (uint64_t *)rw_addr;
+        uint64_t v = val, cur;
+        switch (opc)
+        {
+        case 0: old = __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); break;
+        case 1: old = __atomic_fetch_and(p, ~v, __ATOMIC_SEQ_CST); break;
+        case 2: old = __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST); break;
+        case 3: old = __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); break;
+        default:
+            cur = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+            for (;;)
+            {
+                uint64_t next = (opc == 4) ? ((int64_t)v > (int64_t)cur ? v : cur)
+                              : (opc == 5) ? ((int64_t)v < (int64_t)cur ? v : cur)
+                              : (opc == 6) ? (v > cur ? v : cur)
+                                           : (v < cur ? v : cur);
+                if (__atomic_compare_exchange_n(p, &cur, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                { old = cur; break; }
+            }
+            break;
+        }
+        break;
+    }
+    }
+    ios_mach_write_dst(state, rt, old);
+    return 1;
+}
+
+/* Classify a SIGBUS data abort as write vs. read using hardware ESR_EL1.WnR
+ * when available. The legacy bit-22 instruction check misclassified LSE atomic
+ * RMWs (CASAL/LDADDAL/SWPAL), whose bit 22 is an acquire/release flag rather
+ * than a load/store bit, causing FEX's SMC write-trap handler to skip invalidation. */
+static int ios_bus_fault_is_write(DWORD64 esr, uint32_t insn)
+{
+    unsigned ec = (unsigned)((esr >> 26) & 0x3fu);
+    if (ec == 0x24u || ec == 0x25u)
+        return (esr & 0x40u) != 0;
+    if ((insn & 0x3fa07c00u) == 0x08a07c00u ||   /* CAS* */
+        (insn & 0xbfa07c00u) == 0x08207c00u ||   /* CASP* */
+        (insn & 0x3f208c00u) == 0x38200000u ||   /* LDADD..LDUMIN / ST* */
+        (insn & 0x3f20fc00u) == 0x38208000u)     /* SWP* */
+        return 1;
+    return (insn & 0x0a000000u) == 0x08000000u && !(insn & 0x00400000u);
+}
+
+/* Single Mach exception server thread flag: when a cross-page alias store is
+ * refused on a secondary 4 KB page whose address differs from hardware FAR,
+ * dispatch that secondary address immediately instead of letting the transient
+ * debounce drop to BSD SIGBUS with the primary page's FAR. */
+static int ios_mach_secondary_fault_bypass_debounce = 0;
+
 /* ml938/ml939: defined far below, next to the store emulator they reuse.
  * Declared here because the Mach exception thread is the primary caller and
  * sits earlier in the file. */
@@ -2278,6 +2780,7 @@ static void *ios_mach_exception_thread( void *arg )
         if (kr == KERN_SUCCESS)
         {
             uintptr_t fault_addr = (uintptr_t)req->code[1];
+            uintptr_t secondary_denied_addr = 0;
             ios_redelivery_observe( thread, &state, &neon_state, have_neon,
                                     req->exception, req->code[0], fault_addr );
 #ifdef WINE_IOS
@@ -3653,37 +4156,9 @@ static void *ios_mach_exception_thread( void *arg )
                      * STP q,q (pre/post-index variants): 0xAD8, 0xACC, etc.
                      * For now, emulate the family: top 7 bits = 0b1010110, bit 31:25 = 0x56,
                      * mask 0xFE000000 matches 0xAC000000 — covers 64/128-bit SIMD STP variants. */
-                    /* iOS-Madeira ml629: Q-PAIR STORES — ALL FOUR ADDRESSING MODES.
-                     *
-                     * The previous test pinned bit23 to 0:
-                     *     (insn & 0xFEC00000) == 0xAC000000 || == 0xAD000000
-                     * which covers only the two NON-WRITEBACK forms (non-temporal STNP,
-                     * bits25:23=000, and signed-offset STP, 010). ULTRAKILL/Mono copies into
-                     * its JIT buffer with a 32-byte NEON loop whose store is POST-INDEXED:
-                     *     0xac814570 = STP Q16, Q17, [X11], #32     (bits25:23 = 001)
-                     * so it fell through to [store-undecoded], the write never completed, and
-                     * the process exited 0x80000002. The neighbouring loads in the stream
-                     * (0xacc14590 = LDP Q16,Q17,[X12],#32) confirm the memcpy shape.
-                     *
-                     * Encoding: opc=10 101 V=1 mode(bits25:23) L(bit22) imm7 Rt2 Rn Rt
-                     *   000 non-temporal   no writeback
-                     *   001 post-index     writeback; store at the OLD base
-                     *   010 signed offset  no writeback
-                     *   011 pre-index      writeback; store at the NEW base
-                     * Mask 0xFE400000 == 0xAC000000 fixes opc/101/V and L=0, leaving the mode
-                     * free. L=1 (loads) is deliberately excluded: this is the WRITE-fault
-                     * alias path, and reads from the RX view are already permitted.
-                     *
-                     * 🔑 fault_addr is ALWAYS the effective address the CPU actually used, so
-                     * rw_addr is already right in every mode. Only Rn's writeback must be
-                     * synthesised, and it derives from fault_addr without trusting the
-                     * register: post -> base_new = fault_addr + off; pre -> base_new =
-                     * fault_addr (which already includes off).
-                     * ⚠️ Omitting that writeback would leave the copy loop on one address
-                     * forever — trading a crash for a spin, which is strictly worse.
-                     *
-                     * STP Q is not architecturally one atomic 32-byte transaction, so two
-                     * 16-byte copies are correct. Rn==31 is SP, never __x[31]. */
+                    uintptr_t note_end_addr = 0;
+                    uintptr_t denied_addr = 0;
+                    int plain_decoded = 0;
                     if (have_neon && (insn & 0xFE400000) == 0xAC000000)
                     {
                         const int mode = (insn >> 23) & 0x3; /* 0 stnp, 1 post, 2 offset, 3 pre */
@@ -3693,528 +4168,81 @@ static void *ios_mach_exception_thread( void *arg )
                         int64_t imm7   = (int64_t)((insn >> 15) & 0x7f);
                         if (imm7 & 0x40) imm7 -= 0x80;          /* sign-extend 7 bits */
                         const int64_t off = imm7 * 16;          /* Q registers scale by 16 */
+                        const uint64_t base_old = ios_mach_read_base(&state, rn);
+                        const uint64_t ea = (mode == 1) ? base_old : base_old + (uint64_t)off;
 
-                        /* The WHOLE 32-byte destination must live in the SAME alias, or the
-                         * second copy would land outside it. */
-                        uintptr_t rw_end = in_jit ? ((in_low && !ios_jit_low_contains( (uintptr_t)fault_addr + 31 ))
-                                                     ? 0 : (uintptr_t)(rw + ((fault_addr + 31) - rx)))
-                                                  : (uintptr_t)ios_jit_anon_alias_lookup( fault_addr + 31 );
-                        if (!rw_end || rw_end != (uintptr_t)rw_addr + 31)
+                        /* Single-4KB-page contiguous fast path; spans crossing a 4 KB or
+                         * 16 KB boundary fall through to ios_mach_emulate_plain_store so
+                         * every page is checked and split across non-contiguous aliases. */
+                        if (ea == (uint64_t)fault_addr && (((ea ^ (ea + 31)) & ~0xfffULL) == 0))
                         {
-                            static int stp_span_n;
-                            if (stp_span_n < 4)
-                                dprintf(STDERR_FILENO,
-                                    "[stp-emul] ml629 #%d REFUSING: 32B span leaves the alias "
-                                    "(insn=0x%08x addr=0x%llx rw=0x%llx rw_end=0x%llx)\n",
-                                    ++stp_span_n, insn, (unsigned long long)fault_addr,
-                                    (unsigned long long)rw_addr, (unsigned long long)rw_end);
-                        }
-                        else
-                        {
-                            uint64_t base_old = (mode == 3) ? (uint64_t)fault_addr - (uint64_t)off
-                                                            : (uint64_t)fault_addr;
-                            uint64_t base_new = base_old;
-                            int wb = (mode == 1 || mode == 3);
-
-                            memcpy((void *)rw_addr, &neon_state.__v[rt], 16);
-                            memcpy((void *)(rw_addr + 16), &neon_state.__v[rt2], 16);
-
-                            if (wb)
+                            uintptr_t rw_end = in_jit ? ((in_low && !ios_jit_low_contains( (uintptr_t)fault_addr + 31 ))
+                                                         ? 0 : (uintptr_t)(rw + ((fault_addr + 31) - rx)))
+                                                      : (uintptr_t)ios_jit_anon_alias_lookup( fault_addr + 31 );
+                            if (rw_end && rw_end == (uintptr_t)rw_addr + 31)
                             {
-                                base_new = base_old + (uint64_t)off;
-                                if (rn == 31) state.__sp = base_new;
-                                else          state.__x[rn] = base_new;
-                            }
-                            emulated = 1;
-                            {
-                                static int stp_n;
-                                if (stp_n < 8)
-                                    dprintf(STDERR_FILENO,
-                                        "[stp-emul] ml629 #%d insn=0x%08x mode=%s off=%+lld Rt=q%d Rt2=q%d "
-                                        "Rn=%s%d addr=0x%llx rw=0x%llx base 0x%llx -> 0x%llx%s\n",
-                                        ++stp_n, insn,
-                                        mode == 0 ? "stnp" : mode == 1 ? "post" : mode == 2 ? "offset" : "pre",
-                                        (long long)off, rt, rt2, rn == 31 ? "s" : "x", rn,
-                                        (unsigned long long)fault_addr, (unsigned long long)rw_addr,
-                                        (unsigned long long)base_old, (unsigned long long)base_new,
-                                        wb ? " (writeback)" : " (no writeback)");
-                            }
-                        }
-                    }
-                    /* STR (immediate, unsigned offset, 64-bit): 1111 1001 00 imm12 Rn Rt */
-                    else if ((insn & 0xffc00000) == 0xf9000000)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint64_t *)rw_addr = IOS_STORE_SRC(rt);
-                        emulated = 1;
-                    }
-                    /* STR (immediate, unsigned offset, 32-bit): 1011 1001 00 imm12 Rn Rt */
-                    else if ((insn & 0xffc00000) == 0xb9000000)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint32_t *)rw_addr = (uint32_t)IOS_STORE_SRC(rt);
-                        emulated = 1;
-                    }
-                    /* STRB (immediate, unsigned offset, 8-bit): 0011 1001 00 imm12 Rn Rt */
-                    else if ((insn & 0xffc00000) == 0x39000000)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint8_t *)rw_addr = (uint8_t)IOS_STORE_SRC(rt);
-                        emulated = 1;
-                    }
-                    /* STRH (immediate, unsigned offset, 16-bit): 0111 1001 00 imm12 Rn Rt */
-                    else if ((insn & 0xffc00000) == 0x79000000)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint16_t *)rw_addr = (uint16_t)IOS_STORE_SRC(rt);
-                        emulated = 1;
-                    }
-                    /* STP (signed offset, 64-bit): 10101001 00 imm7 Rt2 Rn Rt */
-                    else if ((insn & 0xffc00000) == 0xa9000000)
-                    {
-                        int rt = insn & 0x1f;
-                        int rt2 = (insn >> 10) & 0x1f;
-                        *(uint64_t *)rw_addr = IOS_STORE_SRC(rt);
-                        *(uint64_t *)(rw_addr + 8) = IOS_STORE_SRC(rt2);
-                        emulated = 1;
-                    }
-                    /* STP (signed offset, 32-bit): 00101001 00 imm7 Rt2 Rn Rt */
-                    else if ((insn & 0xffc00000) == 0x29000000)
-                    {
-                        int rt = insn & 0x1f;
-                        int rt2 = (insn >> 10) & 0x1f;
-                        *(uint32_t *)rw_addr = (uint32_t)IOS_STORE_SRC(rt);
-                        *(uint32_t *)(rw_addr + 4) = (uint32_t)IOS_STORE_SRC(rt2);
-                        emulated = 1;
-                    }
-                    /* STR (register, 64-bit): 1111 1000 001 Rm option S 10 Rn Rt */
-                    else if ((insn & 0xffe00c00) == 0xf8200800)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint64_t *)rw_addr = IOS_STORE_SRC(rt);
-                        emulated = 1;
-                    }
-                    /* STLR (Store-Release Register, 64-bit):
-                     *   1100 1000 1001 1111 1111 11nn nnnt tttt   (mask 0xfffffc00, val 0xc89ffc00)
-                     * Used by FEX's HandleUnalignedAccess backpatch
-                     * (`std::atomic_ref<uint32_t>(PC).store(..., release)` → STLR).
-                     * Without this we infinite-loop on unaligned atomic faults
-                     * because FEX can't patch its own JIT block on iOS RX-only memory. */
-                    else if ((insn & 0xfffffc00) == 0xc89ffc00)
-                    {
-                        int rt = insn & 0x1f;
-                        __atomic_store_n((uint64_t *)rw_addr, IOS_STORE_SRC(rt), __ATOMIC_RELEASE);
-                        emulated = 1;
-                    }
-                    /* STLR (Store-Release Register, 32-bit):
-                     *   1000 1000 1001 1111 1111 11nn nnnt tttt   (mask 0xfffffc00, val 0x889ffc00)
-                     * Same use case — FEX's backpatch is a 32-bit instruction store. */
-                    else if ((insn & 0xfffffc00) == 0x889ffc00)
-                    {
-                        int rt = insn & 0x1f;
-                        __atomic_store_n((uint32_t *)rw_addr, (uint32_t)IOS_STORE_SRC(rt), __ATOMIC_RELEASE);
-                        emulated = 1;
-                    }
-                    /* STLRH (Store-Release 16-bit):
-                     *   0100 1000 1001 1111 1111 11nn nnnt tttt   (mask 0xfffffc00, val 0x489ffc00) */
-                    else if ((insn & 0xfffffc00) == 0x489ffc00)
-                    {
-                        int rt = insn & 0x1f;
-                        __atomic_store_n((uint16_t *)rw_addr, (uint16_t)IOS_STORE_SRC(rt), __ATOMIC_RELEASE);
-                        emulated = 1;
-                    }
-                    /* STLRB (Store-Release 8-bit):
-                     *   0000 1000 1001 1111 1111 11nn nnnt tttt   (mask 0xfffffc00, val 0x089ffc00) */
-                    else if ((insn & 0xfffffc00) == 0x089ffc00)
-                    {
-                        int rt = insn & 0x1f;
-                        __atomic_store_n((uint8_t *)rw_addr, (uint8_t)IOS_STORE_SRC(rt), __ATOMIC_RELEASE);
-                        emulated = 1;
-                    }
-                    /* ml1231: STLURB/STLURH/STLUR (FEAT_LRCPC2, store-release with an
-                     * unscaled 9-bit offset), what FEX emits for guest stores once the
-                     * host reports LRCPC2:
-                     *   ss01 1001 000i iiii iiii 00nn nnnt tttt   (mask 0x3fe00c00, val 0x19000000)
-                     * fault_addr already includes the offset. A guest store can be
-                     * misaligned, so the bytes are copied after a release fence rather
-                     * than with an atomic store that could itself alignment-fault. */
-                    else if ((insn & 0x3fe00c00) == 0x19000000)
-                    {
-                        int rt = insn & 0x1f;
-                        uint64_t v = IOS_STORE_SRC(rt);
-                        __atomic_thread_fence(__ATOMIC_RELEASE);
-                        memcpy((void *)rw_addr, &v, 1u << (insn >> 30));
-                        emulated = 1;
-                    }
-                    /* STR (register, 32-bit): 1011 1000 001 Rm option S 10 Rn Rt */
-                    else if ((insn & 0xffe00c00) == 0xb8200800)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint32_t *)rw_addr = (uint32_t)IOS_STORE_SRC(rt);
-                        emulated = 1;
-                    }
-                    /* STR (immediate, post/pre-index, 64-bit): 1111 1000 00 0imm9 0[10]1 Rn Rt */
-                    else if ((insn & 0xffe00000) == 0xf8000000 && (insn & 0x800) == 0)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint64_t *)rw_addr = IOS_STORE_SRC(rt);
-                        emulated = 1;
-                        /* Post-index (bits 11:10 = 01) / pre-index (bits 11:10 = 11):
-                         * MUST update Rn += signed imm9. Without this, memcpy-style
-                         * loops would write the same address forever. */
-                        int idx_mode = (insn >> 10) & 3;  // bits 11:10
-                        if (idx_mode == 1 || idx_mode == 3)
-                        {
-                            int rn = (insn >> 5) & 0x1f;
-                            int imm9 = (insn >> 12) & 0x1ff;
-                            if (imm9 & 0x100) imm9 |= ~0x1ff;  // sign-extend 9-bit
-                            state.__x[rn] = (uint64_t)((int64_t)state.__x[rn] + imm9);
-                        }
-                    }
-                    /* STR (immediate, post/pre-index, 32-bit): 1011 1000 00 0imm9 0[10]1 Rn Rt */
-                    else if ((insn & 0xffe00000) == 0xb8000000 && (insn & 0x800) == 0)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint32_t *)rw_addr = (uint32_t)IOS_STORE_SRC(rt);
-                        emulated = 1;
-                        int idx_mode = (insn >> 10) & 3;
-                        if (idx_mode == 1 || idx_mode == 3)
-                        {
-                            int rn = (insn >> 5) & 0x1f;
-                            int imm9 = (insn >> 12) & 0x1ff;
-                            if (imm9 & 0x100) imm9 |= ~0x1ff;
-                            state.__x[rn] = (uint64_t)((int64_t)state.__x[rn] + imm9);
-                        }
-                    }
-                    /* STRB (immediate, post/pre-index, 8-bit): 0011 1000 00 0imm9 0[10]1 Rn Rt
-                     * Hits when iOS memcpy handles the trailing bytes after the
-                     * 8-byte D-store loop completes (660 bytes = 82*8 + 4 bytes
-                     * tail; the tail is byte-by-byte). */
-                    else if ((insn & 0xffe00000) == 0x38000000 && (insn & 0x800) == 0)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint8_t *)rw_addr = (uint8_t)IOS_STORE_SRC(rt);
-                        emulated = 1;
-                        int idx_mode = (insn >> 10) & 3;
-                        if (idx_mode == 1 || idx_mode == 3)
-                        {
-                            int rn = (insn >> 5) & 0x1f;
-                            int imm9 = (insn >> 12) & 0x1ff;
-                            if (imm9 & 0x100) imm9 |= ~0x1ff;
-                            state.__x[rn] = (uint64_t)((int64_t)state.__x[rn] + imm9);
-                        }
-                    }
-                    /* STRH (immediate, post/pre-index, 16-bit): 0111 1000 00 0imm9 0[10]1 Rn Rt */
-                    else if ((insn & 0xffe00000) == 0x78000000 && (insn & 0x800) == 0)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint16_t *)rw_addr = (uint16_t)IOS_STORE_SRC(rt);
-                        emulated = 1;
-                        int idx_mode = (insn >> 10) & 3;
-                        if (idx_mode == 1 || idx_mode == 3)
-                        {
-                            int rn = (insn >> 5) & 0x1f;
-                            int imm9 = (insn >> 12) & 0x1ff;
-                            if (imm9 & 0x100) imm9 |= ~0x1ff;
-                            state.__x[rn] = (uint64_t)((int64_t)state.__x[rn] + imm9);
-                        }
-                    }
-                    /* SIMD/FP STR (immediate, post/pre-index, D-reg = 64-bit):
-                     * 11 111 1 00 00 0 imm9 idx Rn Rt   — encoding 0xfc000400 base.
-                     * The fc008600 = `str d0, [x16], #8` from iOS memcpy hits
-                     * this when copying compiled FEX blocks to RX-only memory. */
-                    else if ((insn & 0xffe00000) == 0xfc000000 && (insn & 0xc00) != 0)
-                    {
-                        int rt = insn & 0x1f;
-                        if (have_neon)
-                        {
-                            /* Low 64 bits of the 128-bit Q-reg = D-reg. */
-                            memcpy((void *)rw_addr, &neon_state.__v[rt], 8);
-                            emulated = 1;
-                            int idx_mode = (insn >> 10) & 3;
-                            if (idx_mode == 1 || idx_mode == 3)
-                            {
-                                int rn = (insn >> 5) & 0x1f;
-                                int imm9 = (insn >> 12) & 0x1ff;
-                                if (imm9 & 0x100) imm9 |= ~0x1ff;
-                                state.__x[rn] = (uint64_t)((int64_t)state.__x[rn] + imm9);
-                            }
-                        }
-                    }
-                    /* SIMD/FP STR (immediate, post/pre-index, S-reg = 32-bit):
-                     * 10 111 1 00 00 0 imm9 idx Rn Rt   — base 0xbc000400. */
-                    else if ((insn & 0xffe00000) == 0xbc000000 && (insn & 0xc00) != 0)
-                    {
-                        int rt = insn & 0x1f;
-                        if (have_neon)
-                        {
-                            memcpy((void *)rw_addr, &neon_state.__v[rt], 4);
-                            emulated = 1;
-                            int idx_mode = (insn >> 10) & 3;
-                            if (idx_mode == 1 || idx_mode == 3)
-                            {
-                                int rn = (insn >> 5) & 0x1f;
-                                int imm9 = (insn >> 12) & 0x1ff;
-                                if (imm9 & 0x100) imm9 |= ~0x1ff;
-                                state.__x[rn] = (uint64_t)((int64_t)state.__x[rn] + imm9);
-                            }
-                        }
-                    }
-                    /* SIMD/FP STR (immediate, post/pre-index, Q-reg = 128-bit):
-                     * 00 111 1 00 10 0 imm9 idx Rn Rt   — base 0x3c800400. */
-                    else if ((insn & 0xffe00000) == 0x3c800000 && (insn & 0xc00) != 0)
-                    {
-                        int rt = insn & 0x1f;
-                        if (have_neon)
-                        {
-                            memcpy((void *)rw_addr, &neon_state.__v[rt], 16);
-                            emulated = 1;
-                            int idx_mode = (insn >> 10) & 3;
-                            if (idx_mode == 1 || idx_mode == 3)
-                            {
-                                int rn = (insn >> 5) & 0x1f;
-                                int imm9 = (insn >> 12) & 0x1ff;
-                                if (imm9 & 0x100) imm9 |= ~0x1ff;
-                                state.__x[rn] = (uint64_t)((int64_t)state.__x[rn] + imm9);
-                            }
-                        }
-                    }
-                    /* SIMD/FP STUR (immediate, UNSCALED, Q-reg = 128-bit):
-                     * 00 111 1 00 10 0 imm9 00 Rn Rt   — 0x3c800000, bits[11:10]==00.
-                     * The pre/post-index branch above requires (insn & 0xc00) != 0,
-                     * so the unscaled form fell straight through to "undecoded" —
-                     * the [store-undecoded] "ADD THIS ENCODING" line in ml592.
-                     * NO writeback: unscaled STUR does not modify Rn (the
-                     * post-indexed encoding is 0x3c9f04c0, not 0x3c9f00c0). */
-                    else if ((insn & 0xffe00c00) == 0x3c800000)
-                    {
-                        int rt = insn & 0x1f;
-                        if (have_neon)
-                        {
-                            memcpy((void *)rw_addr, &neon_state.__v[rt], 16);
-                            emulated = 1;
-                        }
-                    }
-                    /* GPR STR (immediate, unsigned offset, 64-bit X-reg):
-                     *   1111 1001 00 imm12 Rn Rt   (base 0xf9000000, mask 0xffc00000)
-                     * Hits for `str xN, [xM, #imm]` and `str xN, [xM]` —
-                     * what the C compiler emits for `*ptr = uint64_value`.
-                     * Wine's PE loader / ARM64EC compiler-generated code triggers this
-                     * when initializing data in a page that's been mprotect'd RX-only
-                     * on iOS. fault_addr already includes the imm12 offset. */
-                    else if ((insn & 0xffc00000) == 0xf9000000)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint64_t *)rw_addr = IOS_STORE_SRC(rt);
-                        emulated = 1;
-                    }
-                    /* GPR STR (immediate, unsigned offset, 32-bit W-reg):
-                     *   1011 1001 00 imm12 Rn Rt   (base 0xb9000000, mask 0xffc00000)
-                     * `*ptr32 = uint32_value` analogue. */
-                    else if ((insn & 0xffc00000) == 0xb9000000)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint32_t *)rw_addr = (uint32_t)IOS_STORE_SRC(rt);
-                        emulated = 1;
-                    }
-                    /* SIMD/FP STR (immediate, unsigned offset, D-reg): 11 111 1 01 00 imm12 Rn Rt */
-                    else if ((insn & 0xffc00000) == 0xfd000000)
-                    {
-                        int rt = insn & 0x1f;
-                        if (have_neon)
-                        {
-                            memcpy((void *)rw_addr, &neon_state.__v[rt], 8);
-                            emulated = 1;
-                        }
-                    }
-                    /* SIMD/FP STR (immediate, unsigned offset, S-reg): 10 111 1 01 00 imm12 Rn Rt */
-                    else if ((insn & 0xffc00000) == 0xbd000000)
-                    {
-                        int rt = insn & 0x1f;
-                        if (have_neon)
-                        {
-                            memcpy((void *)rw_addr, &neon_state.__v[rt], 4);
-                            emulated = 1;
-                        }
-                    }
-                    /* SIMD/FP STR (immediate, unsigned offset, Q-reg): 00 111 1 01 10 imm12 Rn Rt */
-                    else if ((insn & 0xffc00000) == 0x3d800000)
-                    {
-                        int rt = insn & 0x1f;
-                        if (have_neon)
-                        {
-                            memcpy((void *)rw_addr, &neon_state.__v[rt], 16);
-                            emulated = 1;
-                        }
-                    }
-                    /* ml350: STRB (register offset): 0011 1000 001 Rm opt S 10 Rn Rt
-                     * (mask 0xffe00c00, val 0x38200800). FEX's own STLRB backpatch
-                     * rewrites to DMB+`strb wN,[xM,xzr]` — chrome_elf writing its
-                     * interception thunk bytes to an anon-RWX page hit this and
-                     * looped (ml349: insn 0x383f68c8). fault_addr is already the
-                     * final address; no base/offset math needed. */
-                    else if ((insn & 0xffe00c00) == 0x38200800)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint8_t *)rw_addr = (uint8_t)IOS_STORE_SRC(rt);
-                        emulated = 1;
-                    }
-                    /* ml350: STRH (register offset): 0111 1000 001 ... (val 0x78200800) */
-                    else if ((insn & 0xffe00c00) == 0x78200800)
-                    {
-                        int rt = insn & 0x1f;
-                        *(uint16_t *)rw_addr = (uint16_t)IOS_STORE_SRC(rt);
-                        emulated = 1;
-                    }
-                    /* ml1276: SIMD&FP STR (register offset), B/H/S/D/Q:
-                     *   size 111 1 00 opc(1)0 1 Rm option S 10 Rn Rt
-                     *   mask 0x3f600c00, value 0x3c200800; opc<1> picks Q (size 00 only).
-                     * FEX addresses 32-bit guest memory as [x19, wN, uxtw] (x19 = the
-                     * guest window), so a guest SSE store becomes STR qN, [x19, wM, uxtw].
-                     * Terraria's Mono x86 JIT copied into its RWX code buffer with one
-                     * (0x3cab4a70) and, undecoded, looped through FEX's SMC handler 2000
-                     * times: FEX re-granted RWX, the alias page stays physically RX.
-                     * The address is taken from the registers rather than fault_addr,
-                     * which need not be the start of an access that crosses into the
-                     * faulting page; each 16 KB page of the destination takes its own
-                     * alias, and the store is refused unless all of it has one. */
-                    else if ((insn & 0x3f600c00) == 0x3c200800)
-                    {
-                        const unsigned size = insn >> 30;
-                        const unsigned bytes = ((insn >> 23) & 1) ? (size == 0 ? 16u : 0u) : (1u << size);
-                        const unsigned option = (insn >> 13) & 7;
-                        const int rt = insn & 0x1f, rn = (insn >> 5) & 0x1f, rm = (insn >> 16) & 0x1f;
-
-                        if (have_neon && bytes && (option & 2))  /* option<1> = 0 is unallocated */
-                        {
-                            uint64_t off = IOS_STORE_SRC(rm), ea, a;
-                            uintptr_t part_rw[2];
-                            unsigned part_len[2], parts = 0, done = 0, i;
-
-                            if (option == 2) off = (uint32_t)off;                        /* UXTW */
-                            else if (option == 6) off = (uint64_t)(int64_t)(int32_t)off; /* SXTW */
-                            if (insn & 0x1000) off <<= __builtin_ctz(bytes);
-                            ea = (rn == 31 ? state.__sp : state.__x[rn]) + off;
-                            while (done < bytes && parts < 2)
-                            {
-                                unsigned len = bytes - done;
-                                a = ea + done;
-                                if (len > 0x4000 - (a & 0x3fff)) len = 0x4000 - (unsigned)(a & 0x3fff);
-                                part_rw[parts] = (rx && rw && sz && a >= rx && a - rx <= sz - len)
-                                                 ? rw + (a - rx) : ios_jit_anon_alias_lookup( (uintptr_t)a );
-                                if (!part_rw[parts]) break;
-                                part_len[parts++] = len;
-                                done += len;
-                            }
-                            if (done == bytes)
-                            {
-                                const uint8_t *src = (const uint8_t *)&neon_state.__v[rt];
-                                for (i = 0, done = 0; i < parts; done += part_len[i], i++)
-                                    memcpy( (void *)part_rw[i], src + done, part_len[i] );
+                                int wb = (mode == 1 || mode == 3);
+                                memcpy((void *)rw_addr, &neon_state.__v[rt], 16);
+                                memcpy((void *)(rw_addr + 16), &neon_state.__v[rt2], 16);
+                                if (wb) ios_mach_write_base(&state, rn, base_old + (uint64_t)off);
                                 emulated = 1;
-                            }
-                            {
-                                static int simd_reg_n;
-                                if (simd_reg_n < 4)
-                                    dprintf(STDERR_FILENO,
-                                        "[simd-str-reg] ml1276 #%d insn=0x%08x bytes=%u ea=0x%llx fault=0x%llx parts=%u %s\n",
-                                        ++simd_reg_n, insn, bytes, (unsigned long long)ea,
-                                        (unsigned long long)fault_addr, parts,
-                                        emulated ? "emulated" : "REFUSED: a page of the store has no alias");
-                            }
-                        }
-                    }
-                    /* ml1283: the immediate-offset pair and SIMD&FP stores the cases above
-                     * miss, with the base writeback the indexed forms need:
-                     *   STP/STNP Wt|Xt, post-index, pre-index, non-temporal:
-                     *     sf 0 101 0 0 mode(2) 0 imm7 Rt2 Rn Rt, mask 0x7e400000 val 0x28000000
-                     *     (mode 10, signed offset, is matched earlier);
-                     *   SIMD&FP STUR and STR post-/pre-index, B/H/S/D/Q:
-                     *     size 111 1 00 opc(1)0 0 imm9 mode(2) Rn Rt, mask 0x3f600000 val 0x3c000000
-                     *     (mode 00 unscaled, 01 post, 11 pre; 10 is unallocated).
-                     * A 64-bit .NET program reached both, each an access violation while
-                     * undecoded: ntdll's own STP X9, X8, [X10, #0x80]! (0xa9882149)
-                     * initialising a critical section mscoree had placed in RWX memory,
-                     * and Mono's x86 JIT writing a float into its code buffer, translated
-                     * as STUR S0, [X19, #41] (0xbc029260). As ml1276: the address comes from
-                     * the registers, each 16 KB page takes its own alias, the store is
-                     * refused unless all of it has one, and Rn is written back only after
-                     * the whole store. Rn == 31 is SP. */
-                    else if (((insn & 0x7e400000) == 0x28000000 && ((insn >> 23) & 3) != 2)
-                             || ((insn & 0x3f600000) == 0x3c000000 && ((insn >> 10) & 3) != 2))
-                    {
-                        const int pair = (insn & 0x3c000000) == 0x28000000;
-                        const int rt = insn & 0x1f, rn = (insn >> 5) & 0x1f;
-                        uint8_t src[16];
-                        unsigned bytes = 0;
-                        int64_t imm = 0;
-                        int post = 0, wb = 0;
-
-                        if (pair)
-                        {
-                            const unsigned mode = (insn >> 23) & 3;   /* 0 stnp, 1 post, 3 pre */
-                            const unsigned elem = (insn >> 31) ? 8u : 4u;
-                            int64_t imm7 = (int64_t)((insn >> 15) & 0x7f);
-                            uint64_t a = IOS_STORE_SRC(rt), b = IOS_STORE_SRC((insn >> 10) & 0x1f);
-                            if (imm7 & 0x40) imm7 -= 0x80;
-                            imm = imm7 * (int64_t)elem;
-                            post = mode == 1;
-                            wb = mode == 1 || mode == 3;
-                            bytes = 2 * elem;
-                            memcpy( src, &a, elem );
-                            memcpy( src + elem, &b, elem );
-                        }
-                        else if (have_neon)
-                        {
-                            const unsigned size = insn >> 30, mode = (insn >> 10) & 3;
-                            int64_t imm9 = (int64_t)((insn >> 12) & 0x1ff);
-                            if (imm9 & 0x100) imm9 -= 0x200;
-                            imm = imm9;
-                            post = mode == 1;
-                            wb = mode != 0;
-                            bytes = ((insn >> 23) & 1) ? (size == 0 ? 16u : 0u) : (1u << size);
-                            memcpy( src, &neon_state.__v[rt], 16 );
-                        }
-                        if (bytes)
-                        {
-                            const uint64_t base = rn == 31 ? state.__sp : state.__x[rn];
-                            const uint64_t ea = post ? base : base + (uint64_t)imm;
-                            uint64_t a;
-                            uintptr_t part_rw[2];
-                            unsigned part_len[2], parts = 0, done = 0, i;
-
-                            while (done < bytes && parts < 2)
-                            {
-                                unsigned len = bytes - done;
-                                a = ea + done;
-                                if (len > 0x4000 - (a & 0x3fff)) len = 0x4000 - (unsigned)(a & 0x3fff);
-                                part_rw[parts] = (rx && rw && sz && a >= rx && a - rx <= sz - len)
-                                                 ? rw + (a - rx) : ios_jit_anon_alias_lookup( (uintptr_t)a );
-                                if (!part_rw[parts]) break;
-                                part_len[parts++] = len;
-                                done += len;
-                            }
-                            if (done == bytes)
-                            {
-                                for (i = 0, done = 0; i < parts; done += part_len[i], i++)
-                                    memcpy( (void *)part_rw[i], src + done, part_len[i] );
-                                if (wb)
                                 {
-                                    if (rn == 31) state.__sp = base + (uint64_t)imm;
-                                    else          state.__x[rn] = base + (uint64_t)imm;
+                                    static int stp_n;
+                                    if (stp_n < 8)
+                                        dprintf(STDERR_FILENO,
+                                            "[stp-emul] ml629 #%d insn=0x%08x mode=%s off=%+lld Rt=q%d Rt2=q%d "
+                                            "Rn=%s%d addr=0x%llx rw=0x%llx base 0x%llx -> 0x%llx%s\n",
+                                            ++stp_n, insn,
+                                            mode == 0 ? "stnp" : mode == 1 ? "post" : mode == 2 ? "offset" : "pre",
+                                            (long long)off, rt, rt2, rn == 31 ? "s" : "x", rn,
+                                            (unsigned long long)fault_addr, (unsigned long long)rw_addr,
+                                            (unsigned long long)base_old,
+                                            (unsigned long long)(wb ? base_old + (uint64_t)off : base_old),
+                                            wb ? " (writeback)" : " (no writeback)");
                                 }
-                                emulated = 1;
                             }
+                        }
+                    }
+                    /* All non-atomic GPR and SIMD&FP stores (including cross-page STP Q):
+                     * reconstruct effective address from Rn, validate logical write across
+                     * every touched 4 KB page, and split across non-contiguous 16 KB aliases. */
+                    if (!emulated)
+                    {
+                        emulated = ios_mach_emulate_plain_store(insn, fault_addr, &state,
+                                                                &neon_state, have_neon,
+                                                                rx, rw, sz,
+                                                                &denied_addr, &note_end_addr,
+                                                                &plain_decoded);
+                        if (!emulated && plain_decoded && denied_addr &&
+                            ((denied_addr ^ fault_addr) & ~(uintptr_t)0xfffu))
+                            secondary_denied_addr = denied_addr;
+                    }
+                    /* STLR / STLRW / STLRH / STLRB (aligned single-location release store):
+                     *   ss00 1000 1001 1111 1111 11nn nnnt tttt   (mask 0x3ffffc00, val 0x089ffc00) */
+                    if (!emulated && !plain_decoded && (insn & 0x3ffffc00u) == 0x089ffc00u)
+                    {
+                        unsigned stlr_size = insn >> 30;
+                        unsigned stlr_width = 1u << stlr_size;
+                        int rt = (int)(insn & 31u);
+                        int rn = (int)((insn >> 5) & 31u);
+                        int stlr_inside = in_low
+                            ? ios_jit_low_size_global >= stlr_width &&
+                              fault_addr - ios_jit_low_rx_global <= ios_jit_low_size_global - stlr_width
+                            : in_jit ? sz >= stlr_width && fault_addr - rx <= sz - stlr_width
+                            : ios_jit_anon_alias_lookup(fault_addr + stlr_width - 1u) == rw_addr + stlr_width - 1u;
+                        if (stlr_inside &&
+                            ios_mach_read_base(&state, rn) == (uint64_t)fault_addr &&
+                            !(fault_addr & (stlr_width - 1u)))
+                        {
+                            uint64_t v = ios_mach_read_src(&state, rt);
+                            switch (stlr_size)
                             {
-                                static int imm_store_n;
-                                if (imm_store_n < 4)
-                                    dprintf(STDERR_FILENO,
-                                        "[imm-store] ml1283 #%d insn=0x%08x %s bytes=%u ea=0x%llx fault=0x%llx%s %s\n",
-                                        ++imm_store_n, insn, pair ? "stp" : "simd", bytes,
-                                        (unsigned long long)ea, (unsigned long long)fault_addr,
-                                        wb ? " (writeback)" : "",
-                                        emulated ? "emulated" : "REFUSED: a page of the store has no alias");
+                            case 0: __atomic_store_n((uint8_t  *)rw_addr, (uint8_t )v, __ATOMIC_RELEASE); break;
+                            case 1: __atomic_store_n((uint16_t *)rw_addr, (uint16_t)v, __ATOMIC_RELEASE); break;
+                            case 2: __atomic_store_n((uint32_t *)rw_addr, (uint32_t)v, __ATOMIC_RELEASE); break;
+                            default: __atomic_store_n((uint64_t *)rw_addr, v, __ATOMIC_RELEASE); break;
                             }
+                            emulated = 1;
                         }
                     }
                     /* ml1284: STXR / STLXR Ws, Wt|Xt, [Xn] into an aliased page.
@@ -4235,7 +4263,7 @@ static void *ios_mach_exception_thread( void *arg )
                      * 1 when the value changed, so the guest's loop retries as on hardware.
                      * Every write to such a page traps and is handled on the one Mach
                      * exception thread, and the CAS is a real atomic on the shared pages. */
-                    else if ((insn & 0x3fe07c00) == 0x08007c00)
+                    else if (!emulated && !plain_decoded && (insn & 0x3fe07c00) == 0x08007c00)
                     {
                         const unsigned size = insn >> 30;
                         const int rs = (insn >> 16) & 0x1f, rn = (insn >> 5) & 0x1f, rt = insn & 0x1f;
@@ -4415,16 +4443,23 @@ static void *ios_mach_exception_thread( void *arg )
                      * inside FEX's exception path, so they are probably fallout. A wide
                      * speculative decoder carries more correctness surface than this
                      * blocker justifies — add families when they actually appear. */
-                    else if ((insn & 0x3F20FC00) == 0x38208000)
+                    else if (!emulated && !plain_decoded && (insn & 0x3F20FC00) == 0x38208000)
                     {
                         int size_lg2 = (insn >> 30) & 0x3;
+                        unsigned swp_width = 1u << size_lg2;
                         int rs = (insn >> 16) & 0x1f;   /* value to store  */
+                        int rn = (insn >> 5) & 0x1f;
                         int rt = insn & 0x1f;           /* old value lands here */
                         uint64_t align_mask = (1ULL << size_lg2) - 1;
+                        int swp_inside = in_low
+                            ? ios_jit_low_size_global >= swp_width &&
+                              fault_addr - ios_jit_low_rx_global <= ios_jit_low_size_global - swp_width
+                            : in_jit ? sz >= swp_width && fault_addr - rx <= sz - swp_width
+                            : ios_jit_anon_alias_lookup(fault_addr + swp_width - 1u) == rw_addr + swp_width - 1u;
 
                         /* An unaligned atomic cannot be emulated atomically. Fall through
                          * to the discriminator rather than quietly doing something weaker. */
-                        if (rw_addr & align_mask)
+                        if ((rw_addr & align_mask) || (fault_addr & align_mask))
                         {
                             static int swp_unalign_n;
                             if (swp_unalign_n < 4)
@@ -4434,9 +4469,9 @@ static void *ios_mach_exception_thread( void *arg )
                                     ++swp_unalign_n, insn, 1 << size_lg2,
                                     (unsigned long long)fault_addr, (unsigned long long)rw_addr);
                         }
-                        else
+                        else if (swp_inside && ios_mach_read_base(&state, rn) == (uint64_t)fault_addr)
                         {
-                            uint64_t in = (rs == 31) ? 0 : state.__x[rs];
+                            uint64_t in = ios_mach_read_src(&state, rs);
                             uint64_t old;
                             switch (size_lg2)
                             {
@@ -4445,7 +4480,7 @@ static void *ios_mach_exception_thread( void *arg )
                             case 2:  old = __atomic_exchange_n((uint32_t *)rw_addr, (uint32_t)in, __ATOMIC_SEQ_CST); break;
                             default: old = __atomic_exchange_n((uint64_t *)rw_addr,           in, __ATOMIC_SEQ_CST); break;
                             }
-                            if (rt != 31) state.__x[rt] = old;  /* XZR discards the result */
+                            ios_mach_write_dst(&state, rt, old);  /* XZR discards the result */
                             emulated = 1;
 
                             /* ml648: THIS is Mono's backpatcher, and this is the fault
@@ -4481,6 +4516,33 @@ static void *ios_mach_exception_thread( void *arg )
                             }
                         }
                     }
+                    /* LSE atomic RMWs (LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN
+                     * and ST* aliases) on RX aliases (e.g. CoreCLR LOCK XADD -> LDADDAL
+                     * 0xb8f50106 in guest RWX memory). */
+                    else if (!emulated && !plain_decoded && (insn & 0x3f208c00u) == 0x38200000u)
+                    {
+                        unsigned lse_width = 1u << (insn >> 30);
+                        int rn = (int)((insn >> 5) & 31u);
+                        int lse_inside = in_low
+                            ? ios_jit_low_size_global >= lse_width &&
+                              fault_addr - ios_jit_low_rx_global <= ios_jit_low_size_global - lse_width
+                            : in_jit ? sz >= lse_width && fault_addr - rx <= sz - lse_width
+                            : ios_jit_anon_alias_lookup(fault_addr + lse_width - 1u) == rw_addr + lse_width - 1u;
+                        if (lse_inside &&
+                            ios_mach_read_base(&state, rn) == (uint64_t)fault_addr &&
+                            !(fault_addr & (lse_width - 1u)) &&
+                            ios_mach_emulate_lse_atomic(insn, rw_addr, &state))
+                        {
+                            static unsigned lse_mach_logs;
+                            emulated = 1;
+                            if (lse_mach_logs++ < 16)
+                                dprintf(STDERR_FILENO,
+                                        "[mach-lse] insn=%08x pc=%llx addr=%llx rw=%llx width=%u guest=%d\n",
+                                        insn, (unsigned long long)fault_pc,
+                                        (unsigned long long)fault_addr,
+                                        (unsigned long long)rw_addr, lse_width, !in_jit);
+                        }
+                    }
                     /* Both native backpatch locks and guest JIT precodes use
                      * CAS on RX aliases. CoreCLR's CASAL X11,X0,[X25]
                      * (c8ebff20) patches an anonymous guest alias, so limiting
@@ -4514,7 +4576,17 @@ static void *ios_mach_exception_thread( void *arg )
                      * in this decode list — every such miss previously cost a full
                      * run to name (ml349's STRB-reg took one). Print the insn so
                      * the next gap is a one-line diagnosis. Capped. */
-                    if (!emulated)
+                    if (!emulated && secondary_denied_addr)
+                    {
+                        static unsigned cross_trap_logs;
+                        if (cross_trap_logs++ < 16)
+                            dprintf(STDERR_FILENO,
+                                "[alias-cross-trap] pc=%llx fault=%llx denied=%llx insn=0x%08x: secondary page write denied/unmapped\n",
+                                (unsigned long long)fault_pc,
+                                (unsigned long long)fault_addr,
+                                (unsigned long long)secondary_denied_addr, insn);
+                    }
+                    else if (!emulated && !plain_decoded)
                     {
                         static int undecoded_n;
                         if (undecoded_n < 8)
@@ -4532,6 +4604,8 @@ static void *ios_mach_exception_thread( void *arg )
                         {
                             extern void ios_jit_anon_alias_note_write( unsigned long long );
                             ios_jit_anon_alias_note_write( (unsigned long long)fault_addr );
+                            if (note_end_addr && ((note_end_addr ^ fault_addr) & ~(uintptr_t)0x3fffu))
+                                ios_jit_anon_alias_note_write( (unsigned long long)note_end_addr );
 
                             /* ================ ml691 PAGE-GRANULAR W^X ==========
                              *
@@ -4887,7 +4961,8 @@ wx_done: ;
                                 __sync_lock_release(&fc_lock);
                             }
                         }
-                        if (madeira_diag_enabled && (ec <= 5 || (ec % 1000) == 0))
+                        if (madeira_diag_enabled && (ec <= 5 || (ec % 1000) == 0) &&
+                            (fault_addr & 0x3fffu) <= 0x3ff8u)
                         {   /* ml649: the readback below touches both aliases */
                             /* Verify dual-map sharing: read back via the RX
                              * (original) address and compare to what we wrote
@@ -5200,10 +5275,13 @@ skip_reclaim_band: ;
             if (!handled && (req->exception == EXC_BAD_ACCESS ||
                              req->exception == EXC_BAD_INSTRUCTION))
             {
+                uintptr_t deliver_addr = secondary_denied_addr ? secondary_denied_addr : fault_addr;
+                ios_mach_secondary_fault_bypass_debounce = (secondary_denied_addr != 0);
                 if (ios_mach_deliver_guest_exception( thread, &state,
                         &neon_state, have_neon, req->exception,
-                        fault_addr, thread_teb ))
+                        deliver_addr, thread_teb ))
                     handled = 1;
+                ios_mach_secondary_fault_bypass_debounce = 0;
             }
 
             if (handled)
@@ -8455,7 +8533,7 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
      * the decline regime. Dispatch only on the 3rd identical
      * (thread,pc,addr) fault — still well before the script's 8-stop kill.
      * Single server thread services all messages: no atomics needed. */
-    if (!is_align)
+    if (!is_align && !ios_mach_secondary_fault_bypass_debounce)
     {
         static struct { uint64_t key; uint32_t n; } rep[16];
         uint64_t key = ((uint64_t)thread << 48) ^ pc ^ ((uint64_t)fault_addr << 1);
@@ -13023,9 +13101,7 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
             vrec.ExceptionAddress = (void *)PC_sig(bus_ctx);
             {
                 uint32_t f_insn = *(uint32_t *)(uintptr_t)PC_sig(bus_ctx);
-                /* loads have bit22 set in the ld/st register/immediate classes;
-                 * good enough to label the fault direction for wine's repair */
-                if ((f_insn & 0x0a000000) == 0x08000000 && !(f_insn & 0x00400000))
+                if (ios_bus_fault_is_write( get_fault_esr( bus_ctx ), f_insn ))
                     vrec.ExceptionInformation[0] = EXCEPTION_WRITE_FAULT;
             }
 
