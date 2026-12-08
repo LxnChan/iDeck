@@ -157,6 +157,16 @@ run('xcrun', '--sdk', 'iphonesimulator', 'swiftc', '-parse-as-library', '-sdk', 
     '-target', 'arm64-apple-ios17.0-simulator', '-module-cache-path', str(OUT / 'module-cache'),
     str(swift), '-o', str(app / 'LibraryLayoutSmoke'))
 run('codesign', '--force', '--sign', '-', str(app))
+def ipad_rank(name: str):
+    is_11 = 'iPad Pro 11-inch' in name or 'iPad Pro (11-inch)' in name
+    if not is_11:
+        return None
+    for rank, marker in enumerate(['M5', 'M4', 'M2', '4th', '3rd', '2nd', '5'], start=1):
+        if marker in name:
+            return 100 - rank
+    return 50
+
+
 runtimes = sorted(
     [item for item in json.loads(output('xcrun', 'simctl', 'list', 'runtimes', '--json'))['runtimes']
      if item.get('isAvailable') and item['name'].startswith('iOS')],
@@ -165,23 +175,58 @@ runtimes = sorted(
     reverse=True,
 )
 all_types = json.loads(output('xcrun', 'simctl', 'list', 'devicetypes', '--json'))['devicetypes']
-runtime_item, device_type = None, None
+available_devices = json.loads(output('xcrun', 'simctl', 'list', 'devices', 'available', '--json'))['devices']
+
+runtime_item, device_type, existing_udid = None, None, None
 for candidate in runtimes:
-    supported = candidate.get('supportedDeviceTypes') or all_types
-    match = next((dt for dt in reversed(supported)
-                  if 'iPad Pro 11-inch' in dt['name'] or 'iPad Pro (11-inch)' in dt['name']), None)
-    if match is not None:
+    candidates_for_runtime = []
+    for dev in available_devices.get(candidate['identifier'], []):
+        if dev.get('isAvailable', True):
+            score = ipad_rank(dev.get('name', ''))
+            if score is not None:
+                candidates_for_runtime.append((score, dev))
+    if candidates_for_runtime:
+        candidates_for_runtime.sort(key=lambda pair: pair[0], reverse=True)
+        chosen = candidates_for_runtime[0][1]
         runtime_item = candidate
-        device_type = match['identifier']
+        device_type = chosen.get('deviceTypeIdentifier', chosen['name'])
+        existing_udid = chosen['udid']
         break
+
+    supported = candidate.get('supportedDeviceTypes') or all_types
+    ranked_types = []
+    for dt in supported:
+        score = ipad_rank(dt.get('name', ''))
+        if score is not None:
+            ranked_types.append((score, dt))
+    if ranked_types:
+        ranked_types.sort(key=lambda pair: pair[0], reverse=True)
+        runtime_item = candidate
+        device_type = ranked_types[0][1]['identifier']
+        break
+
 assert runtime_item is not None and device_type is not None, ('no compatible iPad Pro 11-inch runtime found', runtimes)
 runtime = runtime_item['identifier']
-print(f"Using simulator runtime: {runtime_item['name']} ({runtime}), device: {device_type}", flush=True)
-device = output('xcrun', 'simctl', 'create', 'iDeck UI Layout', device_type, runtime)
+created_device = existing_udid is None
+if existing_udid is not None:
+    device = existing_udid
+    print(f"Reusing simulator runtime: {runtime_item['name']} ({runtime}), device: {device_type} ({device})", flush=True)
+else:
+    print(f"Creating simulator runtime: {runtime_item['name']} ({runtime}), device: {device_type}", flush=True)
+    device = output('xcrun', 'simctl', 'create', 'iDeck UI Layout', device_type, runtime)
 try:
-    run('xcrun', 'simctl', 'boot', device)
+    boot_proc = subprocess.run(['xcrun', 'simctl', 'boot', device], capture_output=True, text=True)
+    if boot_proc.returncode != 0 and 'current state: Booted' not in (boot_proc.stderr or ''):
+        raise subprocess.CalledProcessError(boot_proc.returncode, boot_proc.args, boot_proc.stdout, boot_proc.stderr)
     run('xcrun', 'simctl', 'bootstatus', device, '-b')
-    run('xcrun', 'simctl', 'status_bar', device, 'override', '--time', '12:10', '--batteryState', 'charged', '--batteryLevel', '100')
+    try:
+        subprocess.run(
+            ['xcrun', 'simctl', 'status_bar', device, 'override', '--time', '12:10', '--batteryState', 'charged', '--batteryLevel', '100'],
+            timeout=12,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        print('Warning: simctl status_bar override timed out; continuing without status bar override', flush=True)
     run('xcrun', 'simctl', 'install', device, str(app))
     reports = {}
     for name, flags in [('library', []), ('settings', ['--settings']),
@@ -215,4 +260,5 @@ try:
     print('PASS: iPad landscape header alignment, Settings/Sort/Add order, return action, collapsed sidebar, and round trips')
 finally:
     subprocess.run(['xcrun', 'simctl', 'shutdown', device], capture_output=True)
-    subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True)
+    if created_device:
+        subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True)
