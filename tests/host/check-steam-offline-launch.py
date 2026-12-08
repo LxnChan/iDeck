@@ -113,7 +113,7 @@ final class TestLibrary {
     static let enabled = true, cloudPlayCheck = true
     static let cloudNoFolders = "no folders"
     static let cloudFresh: TimeInterval = 600
-    var signedIn = true, inSession = false
+    var signedIn = true, signInRejected = true, inSession = false
     var cloudBusy = Set<Int>()
     enum Phase { case checking, downloading, uploading, ready, failed(String) }
     struct State {
@@ -203,7 +203,7 @@ func env(_ key: String) -> String? { getenv(key).map { String(cString: $0) } }
         let legacy = await lib.launchOptions(appID: 42, cachedOnly: true)
         assert(legacy == nil && lib.fetcher.calls == 0)
         let online = await lib.launchOptions(appID: 42)
-        assert(online?.first?.index == 7 && lib.fetcher.calls == 1)
+        assert(online?.first?.index == 7 && lib.fetcher.calls == 1 && !lib.signInRejected)
         print("PASS: real Swift Codable, offline policy, session isolation, Cloud safety and cache-only metadata")
     }
 }
