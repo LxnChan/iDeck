@@ -394,11 +394,17 @@ struct CAuthentication_BeginAuthSessionViaCredentials_Response {
 struct CAuthentication_BeginAuthSessionViaQR_Request {
     var deviceFriendlyName: String = ""
     var platformType: UInt32 = 1
+    var websiteId: String = "Client"
 
     func serialize() -> Data {
         var encoder = ProtobufEncoder()
         encoder.writeString(fieldNumber: 1, value: deviceFriendlyName)
         encoder.writeUInt32(fieldNumber: 2, value: platformType)
+        var deviceEncoder = ProtobufEncoder()
+        deviceEncoder.writeString(fieldNumber: 1, value: deviceFriendlyName)
+        deviceEncoder.writeUInt32(fieldNumber: 2, value: platformType)
+        encoder.writeSubmessage(fieldNumber: 3, value: deviceEncoder.data)
+        encoder.writeString(fieldNumber: 4, value: websiteId)
         return encoder.data
     }
 }

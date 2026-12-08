@@ -87,11 +87,18 @@ actor Server {
         require(requests[1].url?.query == "xml=1", "public fallback has no credential")
 
         await server.configure()
-        _ = try await loader.refresh(steamID: user, accessToken: "", refreshToken: "synthetic-refresh", fetch: fetch, prepareImage: prepare)
+        let renewedBox = NSLock()
+        nonisolated(unsafe) var renewedAccess: String?
+        _ = try await loader.refresh(steamID: user, accessToken: "", refreshToken: "synthetic-refresh", fetch: fetch, prepareImage: prepare) { access, _ in
+            renewedBox.lock(); renewedAccess = access; renewedBox.unlock()
+        }
         requests = await server.requests
         require(requests.count == 3 && requests[0].httpMethod == "POST", "expired access token can be renewed")
         require(requests[0].url?.query == nil, "refresh token stays in the official API POST body")
-        require(String(data: requests[0].httpBody!, encoding: .utf8)!.contains("refresh_token=synthetic%2Drefresh"), "refresh body is encoded")
+        let renewBody = String(data: requests[0].httpBody!, encoding: .utf8)!
+        require(renewBody.contains("refresh_token=synthetic%2Drefresh") && renewBody.contains("renewal_type=0"),
+                "refresh body is encoded and disables refresh-token rotation")
+        require(renewedAccess == jwt(user), "renewed access token is reported back for storage")
         require(requests[1].url?.query?.contains("access_token=") == true, "summary uses the renewed access token")
 
         let beforeInvalidImage = await loader.cached(user)

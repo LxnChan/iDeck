@@ -10,12 +10,14 @@ import UIKit
 /// scanned with the Steam app (default on iPad). When signed in it shows the
 /// account and Sign out.
 struct SteamSignInView: View {
+    var reauthenticate = false
     @ObservedObject private var steam = SteamSignInModel.shared
     @Environment(\.dismiss) private var dismiss
     @State private var method: SteamSignInModel.SignInMethod = UIDevice.current.userInterfaceIdiom == .pad ? .qr : .password
     @State private var account = ""
     @State private var password = ""
     @State private var code = ""
+    @State private var renewing = false
     @FocusState private var focus: Field?
     private enum Field { case account, password, code }
 
@@ -29,7 +31,7 @@ struct SteamSignInView: View {
                             .foregroundStyle(.secondary)
                     }.padding(.vertical, 4)
                 }
-                if let name = steam.accountName {
+                if let name = steam.accountName, !renewing {
                     signedInSection(name)
                 } else if let prompt = steam.guardPrompt {
                     guardSection(prompt)
@@ -53,31 +55,45 @@ struct SteamSignInView: View {
             .navigationTitle("Steam").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(steam.signedIn ? "Done" : "Cancel") { steam.cancelSignIn(); dismiss() }
+                    Button(steam.signedIn && !renewing ? "Done" : "Cancel") { steam.cancelSignIn(); renewing = false; dismiss() }
                 }
             }
             .onAppear {
                 steam.refresh(); steam.signInError = nil
-                guard !steam.signedIn else { return }
+                if reauthenticate, let existing = steam.accountName {
+                    renewing = true
+                    if account.isEmpty { account = existing }
+                }
+                guard !steam.signedIn || renewing else { return }
                 if method == .qr { steam.beginQR() } else { focus = .account }
             }
             .onChange(of: method) { _, value in
                 steam.signInError = nil
-                guard !steam.signedIn else { return }
+                guard !steam.signedIn || renewing else { return }
                 if value == .qr { steam.beginQR() } else { steam.cancelSignIn(); focus = .account }
             }
-            .onChange(of: steam.accountName) { _, name in if name != nil { dismiss() } }
+            .onChange(of: steam.accountName) { _, name in if name != nil && !renewing { dismiss() } }
+            .onReceive(NotificationCenter.default.publisher(for: SteamSignIn.didChange)) { _ in
+                steam.refresh()
+                if steam.signedIn { renewing = false; dismiss() }
+            }
             .onChange(of: steam.guardPrompt) { _, prompt in if prompt?.codeType != nil { focus = .code } }
-            .onDisappear { if !steam.signedIn { steam.cancelSignIn() } }
+            .onDisappear { if !steam.signedIn || renewing { steam.cancelSignIn(); renewing = false } }
         }
     }
 
     private func signedInSection(_ name: String) -> some View {
         Section {
             LabeledContent("Account", value: name)
+            Button("Sign in again") {
+                account = name
+                renewing = true
+                steam.signInError = nil
+                if method == .qr { steam.beginQR() } else { focus = .account }
+            }
             Button("Sign out", role: .destructive) { steam.signOut() }
         } footer: {
-            Text("Signing out removes the token from this device's Keychain.")
+            Text("Sign in again refreshes your token without clearing cached library data. Signing out removes the token from this device's Keychain.")
         }
     }
 

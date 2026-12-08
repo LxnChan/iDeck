@@ -503,6 +503,9 @@ struct SteamGamesSection: View {
                     if SteamGamesRules.showsSignIn(library: libraryEnabled, signedIn: steam.signedIn) {
                         SteamSignInCard { showSignIn = true }
                     }
+                    if signedIn && steam.signInRejected {
+                        SteamReauthCard { showSignIn = true }
+                    }
                     // Saves that differ on the two sides wait for a choice on the game's page.
                     // A line here, not an alert: an alert would close a page that is open.
                     if SteamOwnedLibrary.cloudEnabled, !steam.cloudUndecided.isEmpty {
@@ -568,8 +571,11 @@ struct SteamGamesSection: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { open(entry) }
             }
         }
-        .sheet(isPresented: $showSignIn) { SteamSignInView() }
+        .sheet(isPresented: $showSignIn) { SteamSignInView(reauthenticate: steam.signInRejected) }
         .alert("Steam", isPresented: Binding(get: { steam.error != nil }, set: { if !$0 { steam.error = nil } })) {
+            if steam.signInRejected {
+                Button("Sign In Again") { steam.error = nil; showSignIn = true }
+            }
             Button("OK", role: .cancel) { steam.error = nil }
         } message: { Text(steam.error ?? "") }
     }
@@ -605,6 +611,28 @@ struct SteamSignInCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Sign in to Steam").font(.headline)
                     Text("See your Steam games here and install them without leaving Madeira.")
+                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            }.padding(14)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+        }.buttonStyle(.plain)
+    }
+}
+
+/// Shown while a stored sign-in was rejected by Steam, so cached games stay visible
+/// clearly marked as stale and one tap renews the session to load new purchases.
+struct SteamReauthCard: View {
+    var signIn: () -> Void
+    var body: some View {
+        Button(action: signIn) {
+            HStack(spacing: 14) {
+                Image(systemName: "person.crop.circle.badge.exclamationmark")
+                    .font(.system(size: 30)).foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Steam sign-in expired").font(.headline)
+                    Text("Showing cached games only. Tap to sign in again and load newly purchased games.")
                         .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading)
                 }
                 Spacer(minLength: 0)

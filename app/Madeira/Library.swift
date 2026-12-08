@@ -2260,6 +2260,7 @@ struct LibraryGroupedGames<LocalCell: View>: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = "installed.notInstalled"
     @State private var steamSheet: SteamSelection?
+    @State private var showSignIn = false
 
     private struct SteamSelection: Identifiable { let id: Int }
 
@@ -2304,6 +2305,9 @@ struct LibraryGroupedGames<LocalCell: View>: View {
         let groups = LibraryGrouping.groups(sources.games, by: grouping, sort: sort)
         let collapsed = LibraryGrouping.collapsed(collapsedGroups)
         VStack(alignment: .leading, spacing: 24) {
+            if SteamOwnedLibrary.enabled && steam.signedIn && steam.signInRejected {
+                SteamReauthCard { showSignIn = true }
+            }
             if groups.isEmpty {
                 if search.isEmpty {
                     ContentUnavailableView("Make yourself at home", systemImage: "gamecontroller", description: Text("Copy a game's folder into Madeira › wine › drive_c with the Files app, then tap + and choose its .exe."))
@@ -2340,7 +2344,11 @@ struct LibraryGroupedGames<LocalCell: View>: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { open(entry) }
             }
         }
+        .sheet(isPresented: $showSignIn) { SteamSignInView(reauthenticate: steam.signInRejected) }
         .alert("Steam", isPresented: Binding(get: { steam.error != nil }, set: { if !$0 { steam.error = nil } })) {
+            if steam.signInRejected {
+                Button("Sign In Again") { steam.error = nil; showSignIn = true }
+            }
             Button("OK", role: .cancel) { steam.error = nil }
         } message: { Text(steam.error ?? "") }
     }
@@ -2419,6 +2427,15 @@ struct LibraryGroupedGames<LocalCell: View>: View {
                     await Task.detached(priority: .utility) {
                         UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 112, height: 112))?.pngData()
                     }.value
+                }, onTokenRenewed: { newAccess, rotatedRefresh in
+                    let store = SteamTokenStore()
+                    guard let currentTokens = store.loadTokens(),
+                          currentTokens.accountName.trimmingCharacters(in: .whitespacesAndNewlines) == account,
+                          currentTokens.refreshToken == credentials.refresh else { return }
+                    store.saveTokens(accountName: currentTokens.accountName,
+                                     refreshToken: rotatedRefresh ?? currentTokens.refreshToken,
+                                     accessToken: newAccess,
+                                     steamID: credentials.id)
                 })
             guard generation == current, !Task.isCancelled else { return }
             profile = snapshot.profile; avatar = UIImage(data: snapshot.image)

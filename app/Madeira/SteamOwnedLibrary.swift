@@ -187,6 +187,7 @@ final class SteamOwnedLibrary: ObservableObject {
     static var enabled: Bool { MadeiraDock.enabled && SteamSignIn.flag("MADEIRA_STEAM_LIBRARY", default: true) }
 
     @Published private(set) var signedIn = false
+    @Published private(set) var signInRejected = false
     @Published private(set) var owned: [SteamOwnedGame] = []
     @Published private(set) var refreshing = false
     @Published private(set) var libraryUpdated: Date?
@@ -407,7 +408,11 @@ final class SteamOwnedLibrary: ObservableObject {
     /// Sign-in was stored or removed (SteamSignIn.didChange).
     private func signInChanged() {
         let now = SteamSignIn.isSignedIn
-        guard now != signedIn || (now && Self.accountKey(SteamSignIn.accountName) != cachedAccount) else { return }
+        let wasRejected = signInRejected
+        let nextAccount = Self.accountKey(SteamSignIn.accountName)
+        let sameAccount = now && nextAccount == cachedAccount
+        signInRejected = false
+        guard now != signedIn || (now && wasRejected) || (now && !sameAccount) else { return }
         signedIn = now
         if !now {
             for id in Array(downloads.keys) { pause(id) }
@@ -416,7 +421,9 @@ final class SteamOwnedLibrary: ObservableObject {
             owned = []; libraryUpdated = nil; playtime = [:]; downloads = [:]
             SteamLog.event("[steam-library] signed out: list cleared")
         } else {
-            owned = []; libraryUpdated = nil; playtime = [:]
+            if !sameAccount {
+                owned = []; libraryUpdated = nil; playtime = [:]
+            }
             Task { await refreshLibrary(interactive: true) }
         }
     }
@@ -451,9 +458,11 @@ final class SteamOwnedLibrary: ObservableObject {
         refreshing = true
         defer { refreshing = false }
         do {
+            if interactive { await session.reconnectIfAuthenticated() }
             let apps = try await fetcher.fetchOwnedApps()
             let games = apps.filter(\.installableOnWindows).map(SteamOwnedGame.init)
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            signInRejected = false
             owned = games
             libraryUpdated = Date()
             cachedAccount = Self.accountKey(SteamSignIn.accountName)
@@ -483,6 +492,7 @@ final class SteamOwnedLibrary: ObservableObject {
         guard Self.enabled, signedIn, !inSession, appID > 0, appID <= Int(UInt32.max) else { return nil }
         do {
             guard let info = try await fetcher.fetchAppInfo(appID: UInt32(appID)) else { return nil }
+            signInRejected = false
             if let index = owned.firstIndex(where: { $0.id == appID }) {
                 owned[index].launches = info.launches
                 writeCache()
@@ -497,7 +507,8 @@ final class SteamOwnedLibrary: ObservableObject {
 
     private func handleSessionError(_ error: Error, context: String, report: Bool = true) {
         if case SteamError.logonDenied(let code) = error, SteamError.signInExpiredCodes.contains(code) {
-            self.error = "Your Steam sign-in is no longer valid. Sign out and sign in again in Settings › Steam."
+            signInRejected = true
+            self.error = "Your Steam sign-in is no longer valid. Sign in again to refresh your Steam library and newly purchased games."
             SteamLog.event("[steam-account] stored sign-in rejected code=\(code)")
             return
         }
@@ -522,11 +533,16 @@ final class SteamOwnedLibrary: ObservableObject {
         guard Self.enabled, signedIn, !inSession else { return }
         do {
             let parsed = try SteamPlaytime.parse(try await requestOwnedGamesPlaytime())
+            signInRejected = false
             playtime = parsed
             try? FileManager.default.createDirectory(at: Self.supportFolder, withIntermediateDirectories: true)
             try? JSONEncoder().encode(parsed).write(to: Self.playtimeURL, options: .atomic)
             SteamLog.event("[steam-playtime] apps=\(parsed.count)")
         } catch {
+            if case SteamError.logonDenied(let code) = error, SteamError.signInExpiredCodes.contains(code) {
+                handleSessionError(error, context: "playtime", report: false)
+                return
+            }
             SteamLog.event("[steam-playtime] unavailable reason=\(Self.reason(error))")
         }
     }

@@ -187,11 +187,18 @@ require('guard gate.reopen(sessionRunning: false) else { return }' in changed an
         and 'session.resume()' not in changed and 'session.suspend()' not in changed,
         'a session ending reopens the connection only through the gate (never while Dock holds the account)')
 session_source = sources['SwiftSteam/Core/SteamSession.swift']
+graceful = block(session_source, 'func disconnectGracefully() async')
 suspend = block(session_source, 'func suspend() async')
+logoff_fn = block(session_source, 'func logoff()')
+require('.clientLogOff' not in graceful and 'await connection.disconnect()' in graceful,
+        'disconnectGracefully closes the WebSocket transport without sending ClientLogOff (preserves refresh token)')
 require(suspend.index('isSuspended = true') < suspend.index('await disconnectGracefully()') < suspend.index('await connection.disconnect()'),
-        'suspend: no reconnect from here on, log off, then wait for the socket to close')
-require('if self.isSuspended {' in session_source and 'eMsg: .clientLogOff' in session_source[session_source.index('if self.isSuspended {'):],
-        'a logon that completes after suspend() logs straight off again')
+        'suspend: no reconnect from here on, close transport gracefully, then wait for the socket to close')
+suspended_logon = block(session_source[session_source.index('if self.isSuspended {'):], 'if self.isSuspended')
+require('.clientLogOff' not in suspended_logon and 'await connection.disconnect()' in suspended_logon,
+        'a logon that completes after suspend() drops the transport without revoking the refresh token')
+require('eMsg: .clientLogOff' in logoff_fn,
+        'explicit user sign-out (logoff) still sends ClientLogOff')
 runtime = (app / 'SteamRuntime.swift').read_text()
 relative_root = re.search(r'static let relativeRoot = "([^"]+)"', runtime).group(1)
 require(sources['SteamInstall.swift'].count(f'"{relative_root}/steamapps"') == 1,

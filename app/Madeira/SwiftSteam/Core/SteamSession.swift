@@ -189,33 +189,30 @@ class SteamSession {
         }
     }
 
-    /// Send `ClientLogOff` so Steam servers release the session cleanly,
-    /// then tear down the WebSocket. Prefer this over plain `disconnect()`
-    /// whenever another session for the same account may log in next —
-    /// a raw socket close leaves the session hanging on the server for
-    /// several minutes, which can make the next login look like a
-    /// duplicate/already-online session.
+    /// Close the CM WebSocket transport cleanly without sending `ClientLogOff`.
     ///
-    /// Safe to call from any state — only sends logoff when authenticated;
-    /// always tears down so a half-connected session can still be cleaned
-    /// up.
+    /// In Steam's JWT authentication protocol, `CMsgClientLogOff` (EMsg 5516)
+    /// marks the session's refresh token as logged out (`k_EAuthTokenState_LoggedOut`),
+    /// causing later `ClientLogon` attempts with the stored token to fail with
+    /// `EResult.AccessDenied` (15). Routine disconnects (idle timeout, game
+    /// session handoff to Madeira Dock, and interactive library refreshes)
+    /// must therefore tear down only the WebSocket transport; explicit account
+    /// sign-out uses `logoff()`.
     func disconnectGracefully() async {
-        if connectionState == .authenticated {
-            let logoffData = SteamMessageCodec.encodeClientMessage(
-                eMsg: .clientLogOff,
-                body: Data(),
-                steamID: steamID,
-                sessionID: sessionID
-            )
-            try? await connection.send(logoffData)
-        }
         disconnect()
+        await connection.disconnect()
     }
 
-    /// Stops the session for the length of a game session: logs off, closes the
-    /// socket (awaited, so the account is free before Valve's client signs in)
-    /// and refuses to connect until `resume()`. A second logon for the same
-    /// account would otherwise log one of the two out.
+    /// Reconnect before an interactive refresh so Steam pushes a fresh
+    /// `CMsgClientLicenseList` even when an idle CM socket is still open.
+    func reconnectIfAuthenticated() async {
+        guard !isSuspended, connectionState == .authenticated else { return }
+        await disconnectGracefully()
+    }
+
+    /// Stops the session for the length of a game session: closes the socket
+    /// without revoking the refresh token (awaited, so the transport is down
+    /// before Valve's client signs in) and refuses to connect until `resume()`.
     func suspend() async {
         isSuspended = true
         await disconnectGracefully()
@@ -333,17 +330,13 @@ class SteamSession {
                 }
 
                 // A game session took the account while this logon was on its way
-                // (suspend() ran): log straight off again instead of staying online
-                // next to Valve's client.
+                // (suspend() ran): drop the socket immediately without sending
+                // ClientLogOff, which would revoke the refresh token Dock uses.
                 if self.isSuspended {
-                    let logoff = SteamMessageCodec.encodeClientMessage(eMsg: .clientLogOff, body: Data(),
-                                                                      steamID: message.header.steamid,
-                                                                      sessionID: message.header.clientSessionid)
                     Task { [connection = self.connection] in
-                        try? await connection.send(logoff)
                         await connection.disconnect()
                     }
-                    SteamLog.trace("Logon completed during a game session: logged off again")
+                    SteamLog.trace("Logon completed during a game session: closed transport")
                     resumeThrowing(SteamError.disconnected)
                     return
                 }

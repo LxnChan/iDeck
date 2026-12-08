@@ -187,7 +187,17 @@ func expectError(_ expected: SteamError, _ label: String, _ run: () async throws
         require(strings[8] == "Client" && fields[9] == 1, "credentials: website_id 8 and device_details 9")
 
         var qr = CAuthentication_BeginAuthSessionViaQR_Request(); qr.deviceFriendlyName = "d"
-        require(hex(qr.serialize()) == "0a01641001", "BeginAuthSessionViaQR: device name 1, platform 2")
+        var qrd = ProtobufDecoder(qr.serialize()); var qrStrings: [UInt32: String] = [:]; var qrInts: [UInt32: UInt64] = [:]; var qrFields: [UInt32: Int] = [:]
+        while let tag = try qrd.readTag() {
+            qrFields[tag.fieldNumber, default: 0] += 1
+            switch tag.wireType {
+            case .lengthDelimited: let d = try qrd.readBytes(); qrStrings[tag.fieldNumber] = String(decoding: d, as: UTF8.self)
+            case .varint: qrInts[tag.fieldNumber] = try qrd.readVarint()
+            default: try qrd.skip(wireType: tag.wireType)
+            }
+        }
+        require(qrStrings[1] == "d" && qrInts[2] == 1 && qrFields[3] == 1 && qrStrings[4] == "Client",
+                "BeginAuthSessionViaQR: device name 1, platform 2 (SteamClient), device_details 3, website_id 4")
 
         var code = CAuthentication_UpdateAuthSessionWithSteamGuardCode_Request()
         code.clientID = 5; code.steamid = 0x0110000100000001; code.code = "AB12C"; code.codeType = 3

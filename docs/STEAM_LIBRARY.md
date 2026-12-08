@@ -191,14 +191,15 @@ game session never overlap (`SteamConnectionGate`):
 
 1. A Madeira Dock start (`ContentView.startDock`) first awaits
    `SteamOwnedLibrary.prepareDock()`: downloads pause, the running one is
-   awaited, and the app's connection sends `ClientLogOff` and closes its
-   socket.
+   awaited, and the app's connection closes its WebSocket transport without
+   sending `ClientLogOff` (which would revoke the stored refresh token; explicit
+   `ClientLogOff` is reserved for **Sign out**).
 2. Only then are the launch preconditions checked again, the sign-in read from
    `SteamSignIn`, the one-use sign-in transfer written and the session started.
 3. The connection stays closed until Dock's report or session is over (or the
    start failed) and no session runs; then downloads continue. A logon that
-   was already on its way when the session took the account logs straight off
-   again.
+   was already on its way when the session took the account closes its
+   transport straight away without revoking the refresh token.
 
 Any other session also pauses downloads and closes the connection
 (`runWineFullSequence`). Madeira does not start more than one session per app

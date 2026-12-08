@@ -97,7 +97,8 @@ actor SteamProfileLoader {
     }
 
     func refresh(steamID: UInt64, accessToken: String, refreshToken: String = "", fetch: Fetch,
-                 prepareImage: @Sendable (Data) async -> Data?) async throws -> SteamProfileSnapshot {
+                 prepareImage: @Sendable (Data) async -> Data?,
+                 onTokenRenewed: (@Sendable (String, String?) -> Void)? = nil) async throws -> SteamProfileSnapshot {
         try Task.checkCancellation()
         var accessToken = accessToken
         if accessToken.isEmpty, !refreshToken.isEmpty {
@@ -105,13 +106,17 @@ actor SteamProfileLoader {
             request.httpMethod = "POST"
             request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             let encoded = refreshToken.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
-            request.httpBody = Data("refresh_token=\(encoded)&steamid=\(steamID)".utf8)
+            request.httpBody = Data("refresh_token=\(encoded)&steamid=\(steamID)&renewal_type=0".utf8)
             request.timeoutInterval = 10
             if let (data, response) = try? await fetch(request), (response as? HTTPURLResponse)?.statusCode == 200,
                data.count <= 64 * 1024, let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let body = root["response"] as? [String: Any], let token = body["access_token"] as? String,
                SteamSettingsProfile.steamID(refreshToken: token) == steamID {
                 accessToken = token
+                let rotated = (body["refresh_token"] as? String).flatMap {
+                    !$0.isEmpty && SteamSettingsProfile.steamID(refreshToken: $0) == steamID ? $0 : nil
+                }
+                onTokenRenewed?(token, rotated)
             }
         }
         var requests: [URLRequest] = []
