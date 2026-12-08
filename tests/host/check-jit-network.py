@@ -69,8 +69,10 @@ require('LocalDevVPNLaunchCoordinator.shared.start()' in main_app
         'app launch checks LocalDevVPN once and opens its connect URL only when it is installed and unreachable')
 require(launch.count('guard !StikJITHelper.ready else') == 2,
         'launch skips VPN changes when JIT is ready, including readiness gained during the asynchronous probe')
-require('if requireVPN, !route.isLocalDevVPN' not in net and 'queryLockdown(fd, deadline: start + timeout)' in net,
-        'other VPNs can satisfy readiness with a bounded lockdownd service check')
+require('if requireVPN, !route.isLocalDevVPN' not in net
+        and 'verifyTunnelEcho(address: address' in net
+        and 'queryLockdown(fd, deadline: start + timeout)' in net,
+        'other VPNs can satisfy readiness with a self-loopback nonce echo or bounded lockdownd service check')
 require('JITNetworkShortcut.shared.restoreLeftover {\n                        LocalDevVPNLaunchCoordinator.shared.start()' in main_app
         and 'func restoreLeftover(completion: @escaping () -> Void = {})' in net
         and 'restoreIfNeeded(completion: completion)' in net,
@@ -125,7 +127,9 @@ LoopbackProbe.address = args[1]
 LoopbackProbe.port = UInt16(args[2])!
 let r = LoopbackProbe.check(timeout: 0.4, requireVPN: args[3] == "1")
 let route = LoopbackProbe.route()
-print("{\"reachable\": \(r.reachable), \"ms\": \(r.milliseconds), \"detail\": \"\(r.detail)\", \"interface\": \"\(route?.interface ?? "-")\", \"vpn\": \(route?.isVPN ?? false), \"ldv\": [\(LoopbackProbe.Route(interface: "utun5", address: "10.7.1.1").isLocalDevVPN), \(LoopbackProbe.Route(interface: "utun5", address: "172.19.0.1").isLocalDevVPN), \(LoopbackProbe.Route(interface: "en0", address: "10.7.1.1").isLocalDevVPN)]}")
+let echoOK = LoopbackProbe.verifyTunnelEcho(address: "127.0.0.1", deadline: CFAbsoluteTimeGetCurrent() + 0.3)
+let echoMisrouted = LoopbackProbe.verifyTunnelEcho(address: "127.0.0.1", deadline: CFAbsoluteTimeGetCurrent() + 0.15, connectPortOverride: LoopbackProbe.port)
+print("{\"reachable\": \(r.reachable), \"ms\": \(r.milliseconds), \"detail\": \"\(r.detail)\", \"interface\": \"\(route?.interface ?? "-")\", \"vpn\": \(route?.isVPN ?? false), \"echoOK\": \(echoOK), \"echoMisrouted\": \(echoMisrouted), \"ldv\": [\(LoopbackProbe.Route(interface: "utun5", address: "10.7.1.1").isLocalDevVPN), \(LoopbackProbe.Route(interface: "utun5", address: "172.19.0.1").isLocalDevVPN), \(LoopbackProbe.Route(interface: "en0", address: "10.7.1.1").isLocalDevVPN)]}")
 '''
 
 
@@ -177,6 +181,8 @@ with tempfile.TemporaryDirectory() as tmp:
         port = srv.getsockname()[1]
         up = run('127.0.0.1', port, False)
         require(up['reachable'] and up['ms'] < 400, 'a framed lockdownd reply verifies in %.1f ms (%s)' % (up['ms'], up['detail']))
+        require(up['echoOK'] is True and up['echoMisrouted'] is False,
+                'self-loopback nonce echo proves local tunnel delivery and rejects a catch-all port sink')
         require(up['interface'].startswith('lo') and up['vpn'] is False,
                 'the route check names the interface traffic leaves by (%s), and lo0 is not a VPN' % up['interface'])
         held = run('127.0.0.1', port, True)

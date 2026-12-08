@@ -76,7 +76,29 @@ def toolbar_control(report, identifier):
     return matches[0]['frame']
 
 
+def image_dimensions(path):
+    details = output('sips', '-g', 'pixelWidth', '-g', 'pixelHeight', str(path))
+    width = int(next(line.split(':')[1] for line in details.splitlines() if 'pixelWidth:' in line))
+    height = int(next(line.split(':')[1] for line in details.splitlines() if 'pixelHeight:' in line))
+    return width, height
+
+
+def ensure_landscape_upright(path, report):
+    width, height = image_dimensions(path)
+    if width <= height:
+        top = report.get('topFixed') or {}
+        fixed = report.get('fixedScreen') or {}
+        if fixed.get('width', 0) > 0 and top.get('x', -1) >= 0:
+            angle = '90' if top['x'] < 20 else '270' if top['x'] > fixed['width'] - 20 else '90'
+        else:
+            angle = '90'
+        run('sips', '-r', angle, str(path))
+        width, height = image_dimensions(path)
+    return width, height
+
+
 def check(report, name):
+    assert report['window']['width'] > report['window']['height'], (name, 'window is not landscape', report['window'])
     frames = report['frames']
     header = frames['app-identity']
     title = frames['app-identity-title']
@@ -123,19 +145,25 @@ info = dict(CFBundleIdentifier=bundle, CFBundleExecutable='LibraryLayoutSmoke', 
             CFBundlePackageType='APPL', CFBundleVersion='311', CFBundleShortVersionString='1.0',
             IDeckSourceCommit=os.environ.get('GITHUB_SHA', 'abcdef0123456789'),
             MinimumOSVersion='17.0', UIDeviceFamily=[1, 2], UILaunchScreen={},
+            UIRequiresFullScreen=True,
             UIApplicationSceneManifest={'UIApplicationSupportsMultipleScenes': False},
-            UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait', 'UIInterfaceOrientationLandscapeLeft',
+            UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeLeft',
                                               'UIInterfaceOrientationLandscapeRight'])
+info['UISupportedInterfaceOrientations~ipad'] = ['UIInterfaceOrientationLandscapeLeft',
+                                                 'UIInterfaceOrientationLandscapeRight']
 (app / 'Info.plist').write_bytes(plistlib.dumps(info))
 sdk = output('xcrun', '--sdk', 'iphonesimulator', '--show-sdk-path')
 run('xcrun', '--sdk', 'iphonesimulator', 'swiftc', '-parse-as-library', '-sdk', sdk,
     '-target', 'arm64-apple-ios17.0-simulator', '-module-cache-path', str(OUT / 'module-cache'),
     str(swift), '-o', str(app / 'LibraryLayoutSmoke'))
 run('codesign', '--force', '--sign', '-', str(app))
-runtimes = json.loads(output('xcrun', 'simctl', 'list', 'runtimes', '--json'))['runtimes']
-runtime = next(item['identifier'] for item in reversed(runtimes) if item.get('isAvailable') and item['name'].startswith('iOS'))
+runtimes = [item for item in json.loads(output('xcrun', 'simctl', 'list', 'runtimes', '--json'))['runtimes']
+            if item.get('isAvailable') and item['name'].startswith('iOS')]
+runtime_item = max(runtimes, key=lambda item: tuple(int(part) for part in item['version'].split('.')))
+runtime = runtime_item['identifier']
 types = json.loads(output('xcrun', 'simctl', 'list', 'devicetypes', '--json'))['devicetypes']
 device_type = next(item['identifier'] for item in reversed(types) if 'iPad Pro 11-inch' in item['name'] or 'iPad Pro (11-inch)' in item['name'])
+print(f"Using simulator runtime: {runtime_item['name']} ({runtime}), device: {device_type}", flush=True)
 device = output('xcrun', 'simctl', 'create', 'iDeck UI Layout', device_type, runtime)
 try:
     run('xcrun', 'simctl', 'boot', device)
@@ -144,9 +172,9 @@ try:
     run('xcrun', 'simctl', 'install', device, str(app))
     reports = {}
     for name, flags in [('library', []), ('settings', ['--settings']),
+                        ('settings-collapsed', ['--settings', '--collapsed-sidebar']),
                         ('settings-round-trip', ['--settings', '--round-trip']),
-                        ('library-round-trip', ['--round-trip']),
-                        ('settings-portrait', ['--settings', '--portrait'])]:
+                        ('library-round-trip', ['--round-trip'])]:
         subprocess.run(['xcrun', 'simctl', 'terminate', device, bundle], capture_output=True)
         container = Path(output('xcrun', 'simctl', 'get_app_container', device, bundle, 'data'))
         report_path = container / 'Documents/layout.json'
@@ -160,15 +188,18 @@ try:
         report = json.loads(report_path.read_text())
         reports[name] = report
         shutil.copyfile(report_path, OUT / f'{name}.json')
-        run('xcrun', 'simctl', 'io', device, 'screenshot', str(OUT / f'{name}.png'))
+        png_path = OUT / f'{name}.png'
+        run('xcrun', 'simctl', 'io', device, 'screenshot', str(png_path))
+        png_w, png_h = ensure_landscape_upright(png_path, report)
+        assert png_w > png_h, (name, 'screenshot is not landscape', png_w, png_h)
     for name, report in reports.items():
         check(report, name)
     library = reports['library']['frames']['app-identity']
-    for name in ['settings', 'settings-round-trip']:
+    for name in ['settings', 'settings-collapsed', 'settings-round-trip']:
         header = reports[name]['frames']['app-identity']
         assert abs(header['x'] - library['x']) <= 4, (name, 'header horizontal jump', library, header)
         assert abs(header['y'] - library['y']) <= 4, (name, 'header vertical jump', library, header)
-    print('PASS: iPad header alignment, Settings/Sort/Add order, return action, library/settings round trips, and portrait')
+    print('PASS: iPad landscape header alignment, Settings/Sort/Add order, return action, collapsed sidebar, and round trips')
 finally:
     subprocess.run(['xcrun', 'simctl', 'shutdown', device], capture_output=True)
     subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True)

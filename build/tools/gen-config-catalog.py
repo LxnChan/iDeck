@@ -844,6 +844,9 @@ OVERLAY = {
     "metalfx-upscale": {"title": "MetalFX upscaling factor", "kind": "choice",
              "note": "Scales the presented picture with Apple's MetalFX spatial scaler (Direct3D 11 and 12). Usually set per game in Game details > Display.",
              "choices": [("", "Off"), ("1.5", "1.5x"), ("2", "2x")]},
+    "env.MADEIRA_LIBRARY_AMBIENT": {"category": "App & front end", "title": "Library card effects",
+             "kind": "bool", "default": "1",
+             "note": "Controls ambient card lighting, press animations, and cover blur effects on the library page (Settings > Diagnostics > Disable card effects). Set to 0 to turn all card effects off and reduce GPU load and heat."},
 }
 
 

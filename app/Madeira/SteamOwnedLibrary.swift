@@ -188,7 +188,12 @@ final class SteamOwnedLibrary: ObservableObject {
 
     @Published private(set) var signedIn = false
     @Published private(set) var signInRejected = false
-    @Published private(set) var owned: [SteamOwnedGame] = []
+    @Published private(set) var owned: [SteamOwnedGame] = [] {
+        didSet {
+            ownedByID = Dictionary(owned.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+    private var ownedByID: [Int: SteamOwnedGame] = [:]
     @Published private(set) var refreshing = false
     @Published private(set) var libraryUpdated: Date?
     /// Steam's playtime and last played, by App ID.
@@ -266,7 +271,7 @@ final class SteamOwnedLibrary: ObservableObject {
             ExternalStorage.shared.refresh()
         }
     }
-    func game(_ appID: Int) -> SteamOwnedGame? { owned.first { $0.id == appID } }
+    func game(_ appID: Int) -> SteamOwnedGame? { ownedByID[appID] }
 
     // MARK: Files
 

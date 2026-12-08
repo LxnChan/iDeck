@@ -2,6 +2,8 @@
 // Copyright 2026 125hz
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
 
+import CoreImage
+import ImageIO
 import SwiftUI
 
 // Steam games in the library (docs/LIBRARY.md, "Steam setup", and
@@ -486,6 +488,8 @@ struct SteamGamesSection: View {
     var body: some View {
         let owned = libraryEnabled ? steam.owned : []
         let signedIn = libraryEnabled && steam.signedIn
+        let entriesByAppID = Dictionary(library.entries.compactMap { entry in entry.steamAppID.map { ($0, entry) } },
+                                        uniquingKeysWith: { first, _ in first })
         let items = SteamGamesRules.items(installed: model.games, owned: owned, search: search)
         let groups = SteamGamesRules.groups(items, downloading: Set(steam.downloads.keys))
         let installed = SteamGamesRules.sorted(groups.installed, by: sort, recorded: recorded)
@@ -524,7 +528,7 @@ struct SteamGamesSection: View {
                         EmptyView()
                     } else if !groups.downloading.isEmpty || !installed.isEmpty {
                         LibraryCells(items: groups.downloading + installed, layout: layout, width: width) { item, list, dense in
-                            cell(item, list: list, dense: dense)
+                            cell(item, list: list, dense: dense, entry: entriesByAppID[item.id])
                         }
                     } else if signedIn && !steam.refreshing && groups.notInstalled.isEmpty && search.isEmpty {
                         Text(steam.libraryUpdated == nil ? "Pull down to load your Steam library."
@@ -533,15 +537,25 @@ struct SteamGamesSection: View {
                     }
                     if part != .installed && signedIn && !groups.notInstalled.isEmpty {
                         Button {
-                            withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.2)) { showUninstalled.toggle() }
+                            showUninstalled.toggle()
                         } label: {
-                            HStack {
+                            HStack(spacing: 10) {
+                                Image(systemName: "icloud.and.arrow.down")
+                                    .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                                 Text("Not installed").font(.headline)
-                                Text("\(groups.notInstalled.count)").font(.subheadline).foregroundStyle(.secondary)
+                                Text("\(groups.notInstalled.count)")
+                                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                    .padding(.horizontal, 8).padding(.vertical, 3)
+                                    .background(.secondary.opacity(0.12), in: Capsule())
                                 Spacer()
                                 Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                                     .rotationEffect(.degrees(showUninstalled ? 90 : 0)).foregroundStyle(.secondary)
-                            }.contentShape(Rectangle()).frame(minHeight: 44)
+                                    .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.18), value: showUninstalled)
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 4)
+                            .frame(minHeight: 46)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .contentShape(Rectangle())
                         }.buttonStyle(.plain)
                             .accessibilityValue(showUninstalled ? "Shown" : "Hidden")
                         // Only create cards and their artwork loaders while expanded.
@@ -580,8 +594,8 @@ struct SteamGamesSection: View {
         } message: { Text(steam.error ?? "") }
     }
 
-    private func cell(_ item: SteamGamesRules.Item, list: Bool, dense: Bool) -> some View {
-        Button { select(item) } label: { SteamGameCell(item: item, list: list, dense: dense) }
+    private func cell(_ item: SteamGamesRules.Item, list: Bool, dense: Bool, entry: LibraryEntry? = nil) -> some View {
+        Button { select(item) } label: { SteamGameCell(item: item, list: list, dense: dense, precomputedEntry: entry) }
             .libraryCardButtonStyle(grid: !list)
             .modifier(ExternalGameAppearance(relative: item.installed?.library ?? ""))
             .id(item.installed.map { library.steamEntry($0, title: item.name).id })
@@ -645,7 +659,229 @@ struct SteamReauthCard: View {
 
 // MARK: - Artwork
 
-/// A game's artwork: its candidates in turn until one loads.
+/// Shared, proxy-aware, off-main-thread Steam cover loader and cache.
+/// Decodes and downsamples covers in the background, pre-bakes the soft center
+/// blur spot for uninstalled cards into a single flat image, and shares one
+/// bounded URLSession pool across bursts without leaving idle sessions open.
+actor SteamArtworkStore {
+    static let shared = SteamArtworkStore()
+
+    nonisolated(unsafe) private static let memoryCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 320
+        return cache
+    }()
+    nonisolated private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static let maxConcurrentDownloads = 6
+    private static let diskFolder: URL = {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("SteamArtwork", isDirectory: true)
+    }()
+
+    private var burstSession: URLSession?
+    private var burstProxyKey: String?
+    private var activeFetches = 0
+    private var activeDownloads = 0
+    private var downloadWaiters: [CheckedContinuation<Void, Never>] = []
+    private var inFlightData: [String: Task<Data?, Never>] = [:]
+
+    nonisolated static func cachedImage(appID: Int, blurred: Bool) -> UIImage? {
+        memoryCache.object(forKey: (blurred ? "blur-\(appID)" : "art-\(appID)") as NSString)
+    }
+
+    nonisolated static func cachedGlowImage(appID: Int) -> UIImage? {
+        memoryCache.object(forKey: "glow-\(appID)" as NSString)
+    }
+
+    func artworkImage(appID: Int, urls: [URL], blurred: Bool) async -> UIImage? {
+        if let hit = Self.cachedImage(appID: appID, blurred: blurred) { return hit }
+        if blurred, let sharp = Self.cachedImage(appID: appID, blurred: false) {
+            let spot = Self.bakeBlurSpot(from: sharp) ?? sharp
+            Self.memoryCache.setObject(spot, forKey: "blur-\(appID)" as NSString)
+            return spot
+        }
+        guard !urls.isEmpty else { return nil }
+        guard let data = await loadImageData(appID: appID, urls: urls) else { return nil }
+        guard !Task.isCancelled else { return nil }
+        guard let sharp = Self.downsampleImage(from: data, maxPixelSize: 420) else { return nil }
+        Self.memoryCache.setObject(sharp, forKey: "art-\(appID)" as NSString)
+        if blurred {
+            let spot = Self.bakeBlurSpot(from: sharp) ?? sharp
+            Self.memoryCache.setObject(spot, forKey: "blur-\(appID)" as NSString)
+            return spot
+        }
+        return sharp
+    }
+
+    func glowImage(appID: Int, urls: [URL]) async -> UIImage? {
+        if let hit = Self.cachedGlowImage(appID: appID) { return hit }
+        if let sharp = Self.cachedImage(appID: appID, blurred: false) {
+            let small = Self.downsample(image: sharp, width: 96) ?? sharp
+            Self.memoryCache.setObject(small, forKey: "glow-\(appID)" as NSString)
+            return small
+        }
+        guard !urls.isEmpty, let data = await loadImageData(appID: appID, urls: urls) else { return nil }
+        guard !Task.isCancelled, let small = Self.downsampleImage(from: data, maxPixelSize: 160) else { return nil }
+        Self.memoryCache.setObject(small, forKey: "glow-\(appID)" as NSString)
+        return small
+    }
+
+    private func loadImageData(appID: Int, urls: [URL]) async -> Data? {
+        let key = "\(appID)-\(Self.fnv1a64(urls.first?.absoluteString ?? ""))"
+        let file = Self.diskFolder.appendingPathComponent("\(key).jpg")
+        if let data = try? Data(contentsOf: file), !data.isEmpty {
+            return data
+        }
+        if let existing = inFlightData[key] {
+            return await existing.value
+        }
+        let task = Task<Data?, Never> { [weak self] in
+            guard let self else { return nil }
+            return await self.downloadAndSave(urls: urls, file: file)
+        }
+        inFlightData[key] = task
+        let data = await task.value
+        inFlightData[key] = nil
+        return data
+    }
+
+    private func downloadAndSave(urls: [URL], file: URL) async -> Data? {
+        guard await acquireDownloadSlot() else { return nil }
+        defer { releaseDownloadSlot() }
+        let session = await acquireSession()
+        defer { releaseSession() }
+
+        for url in urls {
+            if Task.isCancelled { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 15
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                      !data.isEmpty, data.count <= 8 * 1024 * 1024,
+                      let thumb = Self.downsampleImage(from: data, maxPixelSize: 420),
+                      let jpeg = thumb.jpegData(compressionQuality: 0.86) else { continue }
+                try? FileManager.default.createDirectory(at: Self.diskFolder, withIntermediateDirectories: true)
+                try? jpeg.write(to: file, options: .atomic)
+                return jpeg
+            } catch {
+                if Task.isCancelled { return nil }
+            }
+        }
+        return nil
+    }
+
+    private func acquireDownloadSlot() async -> Bool {
+        while activeDownloads >= Self.maxConcurrentDownloads {
+            if Task.isCancelled { return false }
+            await withCheckedContinuation { continuation in
+                downloadWaiters.append(continuation)
+            }
+        }
+        if Task.isCancelled { return false }
+        activeDownloads += 1
+        return true
+    }
+
+    private func releaseDownloadSlot() {
+        activeDownloads = max(0, activeDownloads - 1)
+        if !downloadWaiters.isEmpty {
+            downloadWaiters.removeFirst().resume()
+        }
+    }
+
+    private func acquireSession() async -> URLSession {
+        activeFetches += 1
+        let proxyKey = await MainActor.run {
+            let proxy = NetworkProxySettings.shared
+            return proxy.isAppActive ? "\(proxy.type):\(proxy.cleanHost):\(proxy.port)" : "direct"
+        }
+        if let burstSession, burstProxyKey == proxyKey {
+            return burstSession
+        }
+        burstSession?.finishTasksAndInvalidate()
+        let created = await MainActor.run { () -> URLSession in
+            let config = URLSessionConfiguration.default
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 25
+            config.httpMaximumConnectionsPerHost = 6
+            return NetworkProxySettings.shared.makeSession(configuration: config)
+        }
+        burstSession = created
+        burstProxyKey = proxyKey
+        return created
+    }
+
+    private func releaseSession() {
+        activeFetches = max(0, activeFetches - 1)
+        if activeFetches == 0, let session = burstSession {
+            burstSession = nil
+            burstProxyKey = nil
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    nonisolated private static func fnv1a64(_ text: String) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    nonisolated private static func downsampleImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    nonisolated private static func downsample(image: UIImage, width: CGFloat) -> UIImage? {
+        guard image.size.width > 0, image.size.height > 0 else { return nil }
+        let size = CGSize(width: width, height: (width * image.size.height / image.size.width).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+
+    /// Pre-renders the soft center blur spot once off the main thread so uninstalled
+    /// cards display a single flat bitmap instead of three live blurred view layers.
+    nonisolated private static func bakeBlurSpot(from image: UIImage) -> UIImage? {
+        guard let cg = image.cgImage else { return nil }
+        let input = CIImage(cgImage: cg)
+        let extent = input.extent
+        let side = min(extent.width, extent.height)
+        guard side > 8 else { return nil }
+        let blurred = input.clampedToExtent()
+            .applyingGaussianBlur(sigma: Double(side) * 0.025)
+            .cropped(to: extent)
+        guard let radial = CIFilter(name: "CIRadialGradient", parameters: [
+            "inputCenter": CIVector(x: extent.midX, y: extent.midY),
+            "inputRadius0": Double(side) * 0.16,
+            "inputRadius1": Double(side) * 0.52,
+            "inputColor0": CIColor.white,
+            "inputColor1": CIColor.clear,
+        ])?.outputImage?.cropped(to: extent) else { return nil }
+        let composited = blurred.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: input,
+            kCIInputMaskImageKey: radial,
+        ])
+        guard let rendered = ciContext.createCGImage(composited, from: extent) else { return nil }
+        return UIImage(cgImage: rendered, scale: image.scale, orientation: image.imageOrientation)
+    }
+}
+
+/// A game's artwork: loaded off the main thread through SteamArtworkStore (with a
+/// pre-baked center blur spot for uninstalled games when card effects are enabled).
 struct SteamGameArtwork: View {
     let appID: Int
     /// A game that is not downloaded: no controller glyph while the artwork loads (the
@@ -653,63 +889,34 @@ struct SteamGameArtwork: View {
     /// of the art for that glyph to sit on.
     var notDownloaded = false
     @ObservedObject private var steam = SteamOwnedLibrary.shared
-    @State private var index = 0
+    @ObservedObject private var cardEffects = CardEffectsSetting.shared
+    @State private var image: UIImage?
 
     var body: some View {
+        let wantsBlur = notDownloaded && cardEffects.on
         let urls = SteamGamesRules.artwork(appID: appID) { steam.game($0) }
+        let displayed = image ?? SteamArtworkStore.cachedImage(appID: appID, blurred: wantsBlur)
         GeometryReader { geometry in
             ZStack {
                 Color(uiColor: .secondarySystemFill)
                 if !notDownloaded {
                     Image(systemName: "gamecontroller.fill").font(.largeTitle).foregroundStyle(.secondary)
                 }
-                AsyncImage(url: index < urls.count ? urls[index] : nil) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                            .frame(width: geometry.size.width, height: geometry.size.height).clipped()
-                            .overlay { if notDownloaded { SteamArtworkBlurSpot(image: image, size: geometry.size) } }
-                    case .failure:
-                        Color.clear.onAppear { if index + 1 < urls.count { index += 1 } }
-                    default:
-                        Color.clear
-                    }
+                if let displayed {
+                    Image(uiImage: displayed).resizable().scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height).clipped()
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height).clipped()
         }
         .accessibilityHidden(true)
-        .task(id: appID) { index = 0 }
-    }
-}
-
-/// A soft circle of progressive blur in the middle of a game's artwork, under a
-/// not-downloaded game's download glyph. There is no variable blur for views, so
-/// it stacks copies of the same loaded image, each blurred more and masked to a
-/// smaller radial fade: the blur ramps from the centre out to the sharp artwork
-/// with no edge. Sizes follow the artwork's shorter side, so a list thumbnail gets
-/// the same look as a grid card.
-private struct SteamArtworkBlurSpot: View {
-    let image: Image
-    let size: CGSize
-    /// (blur radius, fade radius) as fractions of the shorter side, outermost first.
-    private static let steps: [(blur: CGFloat, radius: CGFloat)] = [(0.008, 0.55), (0.015, 0.42), (0.025, 0.30)]
-
-    var body: some View {
-        let side = min(size.width, size.height)
-        ZStack {
-            ForEach(Self.steps.indices, id: \.self) { i in
-                image.resizable().scaledToFill()
-                    .frame(width: size.width, height: size.height).clipped()
-                    .blur(radius: side * Self.steps[i].blur, opaque: true)
-                    .mask {
-                        RadialGradient(stops: [.init(color: .black, location: 0), .init(color: .black.opacity(0.85), location: 0.35),
-                                               .init(color: .black.opacity(0.35), location: 0.7), .init(color: .clear, location: 1)],
-                                       center: .center, startRadius: 0, endRadius: side * Self.steps[i].radius)
-                    }
+        .task(id: "\(appID)-\(wantsBlur)-\(urls.first?.absoluteString ?? "")", priority: .utility) {
+            if let cached = SteamArtworkStore.cachedImage(appID: appID, blurred: wantsBlur) {
+                image = cached
+                return
             }
+            image = await SteamArtworkStore.shared.artworkImage(appID: appID, urls: urls, blurred: wantsBlur)
         }
-        .allowsHitTesting(false)
     }
 }
 
@@ -736,16 +943,17 @@ struct SteamGameCell: View {
     let item: SteamGamesRules.Item
     var list = false
     var dense = false
+    var precomputedEntry: LibraryEntry? = nil
     @ObservedObject private var steam = SteamOwnedLibrary.shared
     @ObservedObject private var games = SteamGamesModel.shared
-    @ObservedObject private var library = LibraryModel.shared
+    private var library: LibraryModel { LibraryModel.shared }
 
     var body: some View {
         let download = steam.downloads[item.id]
         let status = SteamGamesRules.status(installed: item.installed, transfer: download?.transfer,
                                             updateAvailable: steam.updateAvailable(appID: item.id, installedBuild: games.builds[item.id]))
         // An installed game's format (bits, graphics API, size) is kept on its library entry.
-        let entry = library.entries.first { $0.steamAppID == item.id }
+        let entry = precomputedEntry ?? library.entries.first { $0.steamAppID == item.id }
         let notDownloaded = item.installed?.installed != true && download == nil
         Group {
             if list && dense {
@@ -788,8 +996,8 @@ struct SteamGameCell: View {
                         .overlay { if notDownloaded { notDownloadedFace(.largeTitle) } }
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                         .modifier(LibraryCardArtworkPress { pressed, bounds in
-                            AmbientGlowItem(id: "steam-\(item.id)", seed: item.id, art: .steam(item.id), dimmed: notDownloaded,
-                                            pressed: pressed, bounds: bounds)
+                            notDownloaded ? nil : AmbientGlowItem(id: "steam-\(item.id)", seed: item.id, art: .steam(item.id),
+                                                                  dimmed: false, pressed: pressed, bounds: bounds)
                         })
                     Text(item.name).font(.subheadline.weight(.semibold)).lineLimit(2)
                     pills(status, entry)
@@ -803,8 +1011,9 @@ struct SteamGameCell: View {
         .accessibilityElement(children: .combine)
         // Read once per install folder, build and picked program, and again when Steam's
         // launch configuration arrives (LibraryModel.refreshSteamMetadata).
-        .task(id: "\(status.showsFormat) \(item.installed?.windowsInstallPath ?? "") \(games.builds[item.id] ?? 0) " +
-                  "\(entry?.steamProgram ?? "") \(steam.game(item.id)?.launches != nil)", priority: .utility) {
+        .task(id: status.showsFormat
+              ? "\(item.id) \(item.installed?.windowsInstallPath ?? "") \(games.builds[item.id] ?? 0) \(entry?.steamProgram ?? "") \(steam.game(item.id)?.launches != nil)"
+              : "idle", priority: .utility) {
             if status.showsFormat, let game = item.installed { await library.refreshSteamMetadata(game, title: item.name) }
         }
     }

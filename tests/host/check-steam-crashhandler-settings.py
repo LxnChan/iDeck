@@ -30,7 +30,7 @@ steam_page = details[details.index('case .steam:'):details.index('case .runtime:
 assert 'SteamSettingsSection(' in steam_page and 'steamClientSettings' in steam_page and 'SavesSection()' in steam_page
 assert re.search(r'case \.diagnostics:\s+diagnosticSettings', details)
 assert 'SettingsSearchResults(' in details
-for option in ('Extended logging', 'Liquid metal', 'Use developer interface'):
+for option in ('Extended logging', 'Liquid metal', 'Disable card effects', 'Use developer interface'):
     assert settings.count(f'Toggle("{option}"') == 1
 assert 'FrontendChoice.choose(new: !on); restartNotice = true' in settings
 assert 'Toggle("Disable crashhandler64.dll"' in settings

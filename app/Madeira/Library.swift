@@ -1709,12 +1709,9 @@ struct AmbientMovie {
 /// each its own width and brightness (seeded, so a card keeps its own). Subtle on
 /// purpose: the gaps between them stay nearly as bright as the beams, and they are
 /// softened, so the glow reads as light with a little texture, not as stripes.
-struct AmbientRays: View {
+private struct AmbientRaysTexture: View, Equatable {
     let seed: Int
-    /// Degrees the beams are turned by; the glow sways them slowly.
-    var turn: Double = 0
-    /// The same beams, crisp and contrasty: the light focused down while its card is pressed.
-    var sharp = false
+    let sharp: Bool
     private static let count = 60
 
     var body: some View {
@@ -1730,8 +1727,23 @@ struct AmbientRays: View {
             at += width
         }
         stops.append(.init(color: stops[0].color, location: 1))
-        return AngularGradient(stops: stops, center: .center, angle: .degrees(turn))
+        return AngularGradient(stops: stops, center: .center)
             .blur(radius: sharp ? 0.6 : 3)
+            .drawingGroup()
+    }
+}
+
+struct AmbientRays: View {
+    let seed: Int
+    /// Degrees the beams are turned by; the glow sways them slowly.
+    var turn: Double = 0
+    /// The same beams, crisp and contrasty: the light focused down while its card is pressed.
+    var sharp = false
+
+    var body: some View {
+        AmbientRaysTexture(seed: seed, sharp: sharp)
+            .equatable()
+            .rotationEffect(.degrees(turn))
     }
 }
 
@@ -1752,8 +1764,20 @@ struct AmbientGlow: View {
     /// toward the artwork with its rays turning crisp, and goes out behind the shrunken
     /// artwork; on release it opens back up slowly.
     var pressed = false
+    var paused = false
+    private let movie: AmbientMovie
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(image: Image, size: CGSize, seed: Int, dimmed: Bool = false, pressed: Bool = false, paused: Bool = false) {
+        self.image = image
+        self.size = size
+        self.seed = seed
+        self.dimmed = dimmed
+        self.pressed = pressed
+        self.paused = paused
+        self.movie = AmbientMovie(seed: seed)
+    }
 
     private func layer(_ angle: Double, _ mirror: Bool, frame: CGSize) -> some View {
         func art() -> some View {
@@ -1780,12 +1804,11 @@ struct AmbientGlow: View {
         // Kept tight, so neighbouring cards' light stays apart in the gaps between them.
         let spread = size.width * 0.17
         let frame = CGSize(width: size.width + spread * 2, height: size.height + spread * 2)
-        let movie = AmbientMovie(seed: seed)
         let dark = scheme == .dark
         // A game that is not installed throws a fainter, less vivid light.
         let strength = (dark ? 0.92 : 0.8) * (dimmed ? 0.3 : 1)
         let plain = layer(0, false, frame: frame), turned = layer(180, false, frame: frame), mirrored = layer(0, true, frame: frame)
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 20, paused: reduceMotion || paused)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
             let f = movie.frame(at: reduceMotion ? 0 : t)
             ZStack {
@@ -1804,7 +1827,10 @@ struct AmbientGlow: View {
                 let turn = reduceMotion ? 0 : 1.2 * sin(t * 0.12 + Double(seed % 97))
                 ZStack {
                     AmbientRays(seed: seed, turn: turn).opacity(pressed ? 0 : 1)
-                    AmbientRays(seed: seed, turn: turn, sharp: true).opacity(pressed ? 1 : 0)
+                    if pressed {
+                        AmbientRays(seed: seed, turn: turn, sharp: true)
+                            .transition(.opacity)
+                    }
                 }
                 // The rays sharpen first, then the light draws in and goes out.
                 .animation(pressed ? .easeOut(duration: 0.2) : .easeIn(duration: 0.9), value: pressed)
@@ -1846,18 +1872,30 @@ struct AmbientGlowKey: PreferenceKey {
     static func reduce(value: inout [AmbientGlowItem], nextValue: () -> [AmbientGlowItem]) { value += nextValue() }
 }
 
-/// The library's ambient light: a glow behind every grid card that has reported
-/// its frame (only the cards the lazy grids have built). MADEIRA_LIBRARY_AMBIENT=0
-/// turns it off.
+/// The library's ambient light: a glow behind every grid card visible in the
+/// scroll viewport (MADEIRA_LIBRARY_AMBIENT=0 or Settings › Diagnostics › Disable card effects turns it off).
 struct AmbientGlowLayer: View {
-    static let enabled = MadeiraConfig.flag("MADEIRA_LIBRARY_AMBIENT")
+    @MainActor static var enabled: Bool { CardEffectsSetting.shared.on }
+    @ObservedObject private var cardEffects = CardEffectsSetting.shared
     let items: [AmbientGlowItem]
+    var viewportSize: CGSize = .zero
+    var paused = false
+
     var body: some View {
-        if Self.enabled {
+        if cardEffects.on && !items.isEmpty {
             GeometryReader { proxy in
+                let contentOrigin = proxy.frame(in: .named("library-scroll")).origin
+                let visibleRect = CGRect(origin: .zero, size: viewportSize).insetBy(dx: -96, dy: -160)
                 var seen = Set<String>()
-                let unique = items.filter { seen.insert($0.id).inserted }
-                ForEach(unique) { item in AmbientGlowCard(item: item, frame: proxy[item.bounds]) }
+                let visible = items.filter { item in
+                    guard seen.insert(item.id).inserted else { return false }
+                    guard viewportSize.width > 0, viewportSize.height > 0 else { return true }
+                    let frame = proxy[item.bounds]
+                    return frame.offsetBy(dx: contentOrigin.x, dy: contentOrigin.y).intersects(visibleRect)
+                }
+                ForEach(visible) { item in
+                    AmbientGlowCard(item: item, frame: proxy[item.bounds], paused: paused)
+                }
             }
         }
     }
@@ -1867,11 +1905,13 @@ struct AmbientGlowLayer: View {
 private struct AmbientGlowCard: View {
     let item: AmbientGlowItem
     let frame: CGRect
+    var paused = false
     @State private var image: UIImage?
     var body: some View {
         ZStack {
-            if let image = image ?? AmbientArtwork.cached(item.id) {
-                AmbientGlow(image: Image(uiImage: image), size: frame.size, seed: item.seed, dimmed: item.dimmed, pressed: item.pressed)
+            if let image = image ?? AmbientArtwork.cached(item) {
+                AmbientGlow(image: Image(uiImage: image), size: frame.size, seed: item.seed, dimmed: item.dimmed,
+                            pressed: item.pressed, paused: paused)
             } else {
                 Color.clear.frame(width: 1, height: 1)
             }
@@ -1883,44 +1923,65 @@ private struct AmbientGlowCard: View {
 
 /// A card's artwork for its glow: loaded once, shrunk (the glow blurs it anyway) and
 /// kept, so the glow's three layers share one small bitmap instead of each decoding
-/// the full artwork.
+/// the full artwork off the main thread.
 @MainActor
 enum AmbientArtwork {
     private static let cache = NSCache<NSString, UIImage>()
 
     static func cached(_ id: String) -> UIImage? { cache.object(forKey: id as NSString) }
 
+    static func cached(_ item: AmbientGlowItem) -> UIImage? {
+        if case .steam(let appID) = item.art, let hit = SteamArtworkStore.cachedGlowImage(appID: appID) {
+            return hit
+        }
+        return cache.object(forKey: item.id as NSString)
+    }
+
     static func load(_ item: AmbientGlowItem) async -> UIImage? {
-        if let hit = cached(item.id) { return hit }
-        var image: UIImage?
+        if let hit = cached(item) { return hit }
+        var small: UIImage?
         switch item.art {
         case .steam(let appID):
-            for url in SteamGamesRules.artwork(appID: appID, owned: { SteamOwnedLibrary.shared.game($0) }) {
-                if let found = await fetch(url) { image = found; break }
-            }
+            let urls = SteamGamesRules.artwork(appID: appID, owned: { SteamOwnedLibrary.shared.game($0) })
+            small = await SteamArtworkStore.shared.glowImage(appID: appID, urls: urls)
         case .library(let entry):
             if let name = entry.coverFile {
-                image = UIImage(contentsOfFile: LibraryModel.documents
-                    .appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path)
+                let path = LibraryModel.documents
+                    .appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path
+                small = await Task.detached(priority: .utility) {
+                    downsampleFile(atPath: path, maxPixelSize: 160)
+                }.value
             } else if let id = entry.steamID ?? entry.steamAppID, let url = SteamCatalog.cover(id) {
-                image = await fetch(url)
+                small = await SteamArtworkStore.shared.glowImage(appID: id, urls: [url])
             }
         }
-        guard let image, image.size.width > 0 else { return nil }
-        let size = CGSize(width: 96, height: (96 * image.size.height / image.size.width).rounded())
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let small = UIGraphicsImageRenderer(size: size, format: format).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
-        cache.setObject(small, forKey: item.id as NSString)
+        if let small { cache.setObject(small, forKey: item.id as NSString) }
         return small
     }
 
-    private static func fetch(_ url: URL) async -> UIImage? {
-        let session = NetworkProxySettings.shared.makeSession()
-        defer { session.invalidateAndCancel() }
-        guard let (data, response) = try? await session.data(from: url),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return UIImage(data: data)
+    nonisolated private static func downsampleFile(atPath path: String, maxPixelSize: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+/// Whether home-page card effects are on: Settings › Diagnostics › Disable card effects,
+/// kept in madeira.cfg as env.MADEIRA_LIBRARY_AMBIENT (on unless it is 0). Covers ambient
+/// card lighting, card press spring animations, and progressive cover blur on uninstalled games.
+@MainActor final class CardEffectsSetting: ObservableObject {
+    static let shared = CardEffectsSetting()
+    @Published var on = MadeiraConfig.flag("MADEIRA_LIBRARY_AMBIENT", fallback: true) {
+        didSet {
+            guard on != oldValue else { return }
+            MadeiraConfig.set("env.MADEIRA_LIBRARY_AMBIENT", on ? nil : "0")
+        }
     }
 }
 
@@ -1945,13 +2006,14 @@ enum AmbientArtwork {
 /// second; held still with Reduce Motion. Its callers draw their previous fill when liquid
 /// metal is off (LiquidMetalSetting).
 struct LiquidMetalFill: View {
+    var paused = false
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geometry in
-            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduceMotion)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduceMotion || paused)) { context in
                 // Kept small, so the shader's float time stays precise.
                 let time = Float(context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3600))
                 Rectangle()
@@ -1995,13 +2057,18 @@ extension View {
 struct LibraryCardArtworkPress: ViewModifier {
     static let pressedScale: CGFloat = 0.94
     @Environment(\.libraryCardPressed) private var pressed
-    let glow: (_ pressed: Bool, _ bounds: Anchor<CGRect>) -> AmbientGlowItem
-    func body(content: Content) -> some View {
-        content
-            .scaleEffect(pressed ? Self.pressedScale : 1)
-            .animation(pressed ? .spring(response: 0.26, dampingFraction: 0.86) : .spring(response: 0.42, dampingFraction: 0.58),
-                       value: pressed)
-            .anchorPreference(key: AmbientGlowKey.self, value: .bounds) { [glow(pressed, $0)] }
+    @ObservedObject private var cardEffects = CardEffectsSetting.shared
+    let glow: (_ pressed: Bool, _ bounds: Anchor<CGRect>) -> AmbientGlowItem?
+    @ViewBuilder func body(content: Content) -> some View {
+        if cardEffects.on {
+            content
+                .scaleEffect(pressed ? Self.pressedScale : 1)
+                .animation(pressed ? .spring(response: 0.26, dampingFraction: 0.86) : .spring(response: 0.42, dampingFraction: 0.58),
+                           value: pressed)
+                .anchorPreference(key: AmbientGlowKey.self, value: .bounds) { glow(pressed, $0).map { [$0] } ?? [] }
+        } else {
+            content
+        }
     }
 }
 
@@ -2104,6 +2171,14 @@ struct LibrarySectionHeader<Trailing: View>: View {
     }
 }
 
+private struct LibraryTransitionWidthKey: EnvironmentKey { static let defaultValue: CGFloat? = nil }
+private extension EnvironmentValues {
+    var libraryTransitionWidth: CGFloat? {
+        get { self[LibraryTransitionWidthKey.self] }
+        set { self[LibraryTransitionWidthKey.self] = newValue }
+    }
+}
+
 /// A section's cards or rows in the library's layout ("cards", "compact",
 /// "list" or "compactList"): every section of the library page uses it.
 struct LibraryCells<Item: Identifiable, Cell: View>: View {
@@ -2111,13 +2186,15 @@ struct LibraryCells<Item: Identifiable, Cell: View>: View {
     let layout: String
     let width: CGFloat
     @ViewBuilder let cell: (_ item: Item, _ list: Bool, _ dense: Bool) -> Cell
+    @Environment(\.libraryTransitionWidth) private var transitionWidth
     var body: some View {
         if layout == "list" || layout == "compactList" {
             let dense = layout == "compactList"
             LazyVStack(spacing: dense ? 4 : 8) { ForEach(items) { item in cell(item, true, dense) } }
         } else {
             let compact = layout == "compact"
-            let width = max(1, min(self.width, 1100) - 32)
+            let effectiveWidth = transitionWidth ?? self.width
+            let width = max(1, min(effectiveWidth, 1100) - 32)
             let count = max(1, Int((width + 12) / (compact ? 110 : 154)))
             let cardWidth = min(compact ? 115.0 : 164.0, (width - CGFloat(count - 1) * 12) / CGFloat(count))
             // The width the cards leave goes into the gaps (up to 34 pt), so the grid
@@ -2268,6 +2345,7 @@ struct LibraryGroupedGames<LocalCell: View>: View {
         var games: [LibraryGrouping.Game] = []
         var entries: [UUID: LibraryEntry] = [:]
         var steam: [Int: SteamGamesRules.Item] = [:]
+        var steamEntries: [Int: LibraryEntry] = [:]
     }
 
     private var sources: Sources {
@@ -2275,8 +2353,10 @@ struct LibraryGroupedGames<LocalCell: View>: View {
         let query = search.trimmingCharacters(in: .whitespaces)
         var steamEntries: [Int: (position: Int, entry: LibraryEntry)] = [:]
         for (position, entry) in library.entries.enumerated() where entry.desktop != true {
-            if let appID = entry.steamAppID { steamEntries[appID] = (position, entry) }
-            else if query.isEmpty || entry.title.localizedCaseInsensitiveContains(query) {
+            if let appID = entry.steamAppID {
+                steamEntries[appID] = (position, entry)
+                result.steamEntries[appID] = entry
+            } else if query.isEmpty || entry.title.localizedCaseInsensitiveContains(query) {
                 result.entries[entry.id] = entry
                 result.games.append(LibraryGrouping.Game(entry: entry, position: position))
             }
@@ -2370,7 +2450,7 @@ struct LibraryGroupedGames<LocalCell: View>: View {
                 Button {
                     if let installed = item.installed { open(library.steamEntry(installed, title: item.name)) }
                     else { steamSheet = SteamSelection(id: appID) }
-                } label: { SteamGameCell(item: item, list: list, dense: dense) }
+                } label: { SteamGameCell(item: item, list: list, dense: dense, precomputedEntry: sources.steamEntries[appID]) }
                     .libraryCardButtonStyle(grid: !list)
                     .modifier(ExternalGameAppearance(relative: item.installed?.library ?? ""))
             }
@@ -2531,7 +2611,7 @@ private enum LibrarySettingsPage: String, CaseIterable, Identifiable {
         case .network: keywords = "proxy network socks socks5 http shadowsocks Steam Connect"
         case .display: keywords = "pointer mouse cursor touch trackpad sensitivity desktop wallpaper background image refresh rate ProMotion 120 Hz"
         case .storage: keywords = "external drive disk folder"
-        case .diagnostics: keywords = "extended logging log appearance liquid metal glass interface developer"
+        case .diagnostics: keywords = "extended logging log appearance liquid metal glass interface developer card effects ambient glow blur animation heat performance disable"
         case .about: keywords = "credits thanks Kusch Qin kuscholar Will Faust Nick 125hz Jfishin Jesse JesseLovelace Dan Perks danperks bahacan16 spitefulowl meshoklv TheHadesc version license"
         }
         return title + " " + summary + " " + keywords
@@ -2564,6 +2644,7 @@ struct LibraryView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject private var liquidMetal = LiquidMetalSetting.shared
+    @ObservedObject private var cardEffects = CardEffectsSetting.shared
     var play: (LibraryEntry) -> Void
     var enableJIT: () -> Void
     @ObservedObject private var jitState = LibraryJITState.shared
@@ -2595,6 +2676,7 @@ struct LibraryView: View {
     @ObservedObject private var controller = LibraryController.shared
     @ObservedObject private var input = InputSettings.shared
     @State private var tab = 0
+    @State private var frozenLibraryWidth: CGFloat = 0
     // The interface the next start uses (FrontendChoice).
     @State private var developerUI = !FrontendChoice.preferNew
     @State private var restartNotice = false
@@ -2789,11 +2871,12 @@ struct LibraryView: View {
                             .navigationTitle("")
                             .navigationBarTitleDisplayMode(.inline)
                             .toolbar { LibraryAppHeader(); libraryToolbar }
+                            .geometryGroup()
+                            .transition(.opacity)
                     } else {
                         settingsSelection
                             .navigationTitle("")
                             .toolbar {
-                                settingsToolbar
                                 ToolbarItem(placement: .topBarTrailing) {
                                     Button {
                                         settingsColumns = settingsColumns == .detailOnly ? .all : .detailOnly
@@ -2802,7 +2885,10 @@ struct LibraryView: View {
                                     }
                                     .accessibilityIdentifier("settings-sidebar-toggle")
                                 }
+                                settingsToolbar
                             }
+                            .geometryGroup()
+                            .transition(.opacity)
                     }
                 }
                 .toolbar(removing: .sidebarToggle)
@@ -2832,8 +2918,12 @@ struct LibraryView: View {
                             return Visibility.visible
                         }(), for: .navigationBar)
                 }
+                .geometryGroup()
+                .transition(.opacity)
             } else {
                 settings
+                    .geometryGroup()
+                    .transition(.opacity)
             }
         }
     }
@@ -2875,17 +2965,16 @@ struct LibraryView: View {
     @ToolbarContentBuilder private var settingsToolbar: some ToolbarContent {
         ToolbarItem(placement: .topBarTrailing) {
             Button("Done") { switchTab(to: 0) }
+                .fontWeight(.semibold)
                 .accessibilityHint("Return to the library")
                 .accessibilityIdentifier("settings-done")
         }
     }
     private func switchTab(to newTab: Int) {
         guard newTab != tab else { return }
-        // Replacing a library grid and expanding the sidebar in one implicit
-        // animation makes every card and form row participate in the transition.
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
+        // The library grid locks its pre-transition width via libraryTransitionWidth so
+        // the native split-view sidebar slide and opacity cross-fade never reflow columns.
+        withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .snappy(duration: 0.28, extraBounce: 0)) {
             tab = newTab
             settingsColumns = .all
             settingsCompactColumn = .sidebar
@@ -2926,14 +3015,19 @@ struct LibraryView: View {
         }
     }
     @ViewBuilder private var settingsSelection: some View {
-        if matchingSettingsPages.isEmpty {
-            ContentUnavailableView.search(text: settingsQuery)
-        } else if let settingsPage {
-            settingsDetail(settingsPage)
-        } else {
-            ContentUnavailableView("Select a Category", systemImage: "gearshape",
-                                   description: Text("Choose a settings category in the sidebar."))
+        Group {
+            if matchingSettingsPages.isEmpty {
+                ContentUnavailableView.search(text: settingsQuery)
+            } else if let settingsPage {
+                settingsDetail(settingsPage)
+                    .id(settingsPage)
+                    .transition(.opacity)
+            } else {
+                ContentUnavailableView("Select a Category", systemImage: "gearshape",
+                                       description: Text("Choose a settings category in the sidebar."))
+            }
         }
+        .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeOut(duration: 0.16), value: settingsPage)
     }
     private var settings: some View {
         // Native columns provide sidebar visibility, selection, and compact navigation.
@@ -3039,16 +3133,18 @@ struct LibraryView: View {
     }
     private func settingsIntroduction(_ page: LibrarySettingsPage) -> some View {
         Section {
-            VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 16) {
                 Image(systemName: page.symbol)
-                    .font(.system(size: 30, weight: .medium)).foregroundStyle(.white)
-                    .frame(width: 60, height: 60)
-                    .background(page.color, in: RoundedRectangle(cornerRadius: 14))
+                    .font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
+                    .frame(width: 52, height: 52)
+                    .background(page.color.gradient, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                     .accessibilityHidden(true)
-                Text(page.title).font(.title2.bold())
-                Text(page.summary).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(page.title).font(.title3.bold())
+                    Text(page.summary).font(.subheadline).foregroundStyle(.secondary)
+                }
             }
-            .padding(.vertical, 12)
+            .padding(.vertical, 6)
         }
     }
     private var steamClientSettings: some View {
@@ -3084,15 +3180,17 @@ struct LibraryView: View {
         Section {
             Toggle("Extended logging", isOn: $input.diagnostics)
             Toggle("Liquid metal", isOn: $liquidMetal.on)
+            Toggle("Disable card effects", isOn: Binding(get: { !cardEffects.on }, set: { cardEffects.on = !$0 }))
             Toggle("Use developer interface", isOn: Binding(get: { developerUI }, set: { on in
                 developerUI = on; FrontendChoice.choose(new: !on); restartNotice = true
             }))
         } header: { Text("Diagnostics") } footer: {
-            Text("Liquid metal adds flowing chrome to the bars and Desktop button; off, they use the system's Liquid Glass. The developer interface opens Madeira's original diagnostic screen after restarting the app.")
+            Text("Liquid metal adds flowing chrome to the bars and Desktop button; off, they use the system's Liquid Glass. Disable card effects turns off ambient card lighting, press animations, and cover blur effects on the library page to reduce GPU use and heat. The developer interface opens Madeira's original diagnostic screen after restarting the app.")
         }
     }
     private var library: some View {
-        GeometryReader { viewport in
+        let effectsPaused = tab != 0 || selected != nil || browser || settingsSheet != nil || onboarding.presented || scenePhase != .active
+        return GeometryReader { viewport in
         ScrollViewReader { reader in
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
@@ -3108,13 +3206,14 @@ struct LibraryView: View {
                                     .font(.subheadline.weight(.semibold)).foregroundStyle(light ? .black : .white)
                                     .shadow(color: (light ? Color.white : .black).opacity(0.75), radius: 2.5)
                                     .padding(.horizontal, 14).frame(minHeight: 44)
-                                    .background(LiquidMetalFill())
+                                    .background(LiquidMetalFill(paused: effectsPaused))
                                     .contentShape(Capsule())
                             } else {
                                 Label("Desktop", systemImage: "desktopcomputer")
                                     .lineLimit(1)
                                     .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
                                     .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                             }
                         }.buttonStyle(.plain)
                             .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.4), value: liquidMetal.on)
@@ -3133,13 +3232,14 @@ struct LibraryView: View {
                                         .font(.subheadline.weight(.semibold)).foregroundStyle(light ? .black : .white)
                                         .shadow(color: (light ? Color.white : .black).opacity(0.75), radius: 2.5)
                                         .padding(.horizontal, 14).frame(minHeight: 44)
-                                        .background(LiquidMetalFill())
+                                        .background(LiquidMetalFill(paused: effectsPaused))
                                         .contentShape(Capsule())
                                 } else {
                                     Label("Steam Launcher", systemImage: "gamecontroller")
                                         .lineLimit(1)
                                         .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
                                         .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                                 }
                             }.buttonStyle(.plain)
                                 .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.4), value: liquidMetal.on)
@@ -3172,13 +3272,14 @@ struct LibraryView: View {
                                         .font(.subheadline.weight(.semibold)).foregroundStyle(light ? .black : .white)
                                         .shadow(color: (light ? Color.white : .black).opacity(0.75), radius: 2.5)
                                         .padding(.horizontal, 14).frame(minHeight: 44)
-                                        .background(LiquidMetalFill())
+                                        .background(LiquidMetalFill(paused: effectsPaused))
                                         .contentShape(Capsule())
                                 } else {
                                     Label("Steam Big Picture Mode", systemImage: "gamecontroller.fill")
                                         .lineLimit(1)
                                         .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
                                         .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                                 }
                             }.buttonStyle(.plain)
                                 .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.4), value: liquidMetal.on)
@@ -3251,8 +3352,15 @@ struct LibraryView: View {
                 }
             }
             // Ambient light behind the grid cards, in the content's own space so it scrolls with them.
-            .backgroundPreferenceValue(AmbientGlowKey.self) { AmbientGlowLayer(items: $0) }
+            .backgroundPreferenceValue(AmbientGlowKey.self) {
+                AmbientGlowLayer(items: $0, viewportSize: viewport.size, paused: effectsPaused)
+            }
             .padding(16).frame(maxWidth: 1100).frame(maxWidth: .infinity)
+        }
+        .coordinateSpace(name: "library-scroll")
+        .environment(\.libraryTransitionWidth, tab == 0 ? nil : (frozenLibraryWidth > 0 ? frozenLibraryWidth : nil))
+        .onChange(of: viewport.size.width, initial: true) { _, width in
+            if tab == 0, width > 0 { frozenLibraryWidth = width }
         }
         .refreshable { await SteamGamesSection.refresh() }
         .onReceive(controller.commands) { command in

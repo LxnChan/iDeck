@@ -169,12 +169,15 @@ Otherwise the probe uses two steps:
 1. The route: which interface traffic to `10.7.0.1` would leave by, asked of the
    kernel without sending anything. It must be a VPN interface. Wi-Fi and
    cellular routes fail immediately.
-2. Through a VPN interface: a TCP connection, at most 0.4 s including service
-   verification. LocalDevVPN's established `10.7.0.0/16` route keeps its TCP
-   probe because that transport closes plain `QueryType` requests. Other VPNs
-   must return a framed plist identifying `com.apple.mobile.lockdown` in
-   response to `QueryType`. A proxy that merely accepts TCP, closes early,
-   stays silent, or returns an invalid or oversized frame does not qualify.
+2. Through a VPN interface: a TCP connection to `10.7.0.1:62078`, at most 0.4 s
+   including loopback verification. Because iOS `lockdownd` closes plain
+   `QueryType` requests over any network tunnel, LocalDevVPN's `10.7.0.0/16`
+   route keeps its TCP connect probe while other VPNs (such as Shadowrocket
+   configured with `10.7.0.1` loopback) verify a random nonce echo through
+   `10.7.0.1` to an ephemeral in-process listener, falling back to a framed
+   `com.apple.mobile.lockdown` `QueryType` reply. A catch-all proxy TUN that
+   merely accepts TCP without looping `10.7.0.1` back to this device does not
+   qualify.
 
 A compatible VPN must expose the same `10.7.0.1:62078` endpoint. This does not
 add support for arbitrary tunnel addresses or protocols. Physical-device

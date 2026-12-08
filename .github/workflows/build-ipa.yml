@@ -59,7 +59,7 @@ concurrency:
 jobs:
   build:
     name: Build & Package IPA
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 360
 
     steps:
@@ -157,8 +157,17 @@ jobs:
 
       - name: Install build tools (LLVM & Bison)
         run: |
-          brew install llvm bison cmake ninja meson pkg-config flex autoconf automake libtool
-          echo "/opt/homebrew/opt/llvm/bin" >> $GITHUB_PATH
+          for pkg in bison cmake ninja meson pkg-config flex autoconf automake libtool; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+          if [ -x /opt/homebrew/opt/llvm/bin/llvm-objcopy ]; then
+            echo "/opt/homebrew/opt/llvm/bin" >> $GITHUB_PATH
+          elif [ -x /opt/homebrew/opt/llvm@20/bin/llvm-objcopy ]; then
+            echo "/opt/homebrew/opt/llvm@20/bin" >> $GITHUB_PATH
+          else
+            brew install llvm
+            echo "/opt/homebrew/opt/llvm/bin" >> $GITHUB_PATH
+          fi
           echo "/opt/homebrew/opt/bison/bin" >> $GITHUB_PATH
           echo "Installed tools:"
           which llvm-objcopy || true

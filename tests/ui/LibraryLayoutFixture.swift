@@ -94,7 +94,10 @@ private struct NativeMeasure: UIViewRepresentable {
             for child in view.subviews { walk(child) }
         }
         walk(window)
+        let fixedBounds = window.screen.fixedCoordinateSpace.bounds
+        let topFixed = window.convert(CGPoint(x: window.bounds.midX, y: 0), to: window.screen.fixedCoordinateSpace)
         let report: [String: Any] = ["window": rect(window.bounds), "safeTop": window.safeAreaInsets.top,
+            "fixedScreen": rect(fixedBounds), "topFixed": ["x": topFixed.x, "y": topFixed.y],
             "frames": frames.mapValues(rect), "navigationBars": bars, "buttons": buttons]
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("layout.json")
@@ -128,12 +131,14 @@ private struct LayoutFixture: View {
     var body: some View {
         // PRODUCTION_NAVIGATION_ROOT
         .task {
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: .seconds(1))
             if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
-                let portrait = ProcessInfo.processInfo.arguments.contains("--portrait")
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: portrait ? .portrait : .landscapeLeft))
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
             }
-            if ProcessInfo.processInfo.arguments.contains("--round-trip") {
+            if ProcessInfo.processInfo.arguments.contains("--collapsed-sidebar") {
+                try? await Task.sleep(for: .seconds(0.8))
+                settingsColumns = .detailOnly
+            } else if ProcessInfo.processInfo.arguments.contains("--round-trip") {
                 try? await Task.sleep(for: .seconds(1))
                 switchTab(to: 0)
                 try? await Task.sleep(for: .seconds(1))
@@ -178,16 +183,19 @@ private struct LayoutFixture: View {
     private func settingsDetail(_ page: LibrarySettingsPage) -> some View {
         Form {
             Section {
-                VStack(alignment: .leading, spacing: 12) {
-                    Image(systemName: page.symbol).font(.system(size: 30, weight: .medium)).foregroundStyle(.white)
-                        .frame(width: 60, height: 60).background(page.color, in: RoundedRectangle(cornerRadius: 14))
-                    Text(page.title).font(.title2.bold())
-                    Text(page.summary).foregroundStyle(.secondary)
-                }.padding(.vertical, 12)
+                HStack(alignment: .center, spacing: 16) {
+                    Image(systemName: page.symbol).font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
+                        .frame(width: 52, height: 52).background(page.color.gradient, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(page.title).font(.title3.bold())
+                        Text(page.summary).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }.padding(.vertical, 6)
             }
             Section("Diagnostics") {
                 Toggle("Extended logging", isOn: .constant(true))
                 Toggle("Liquid metal", isOn: .constant(false))
+                Toggle("Disable card effects", isOn: .constant(false))
                 Toggle("Use developer interface", isOn: .constant(false))
             }
         }

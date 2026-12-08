@@ -24,11 +24,15 @@ import UIKit
 ///    with an unsent UDP connect (no packets, microseconds). Not a VPN interface means
 ///    LocalDevVPN is not routing it, so a network that accepts any connection (a proxy;
 ///    the 18 Pro's Wi-Fi has one) is never asked.
-///    Other VPNs can provide the same service. On those routes, verify a framed
-///    lockdownd QueryType reply so a catch-all proxy accepting TCP is insufficient.
+///    Other VPNs (such as Shadowrocket configured with 10.7.0.1 loopback) can provide
+///    the same local debug route. Because iOS lockdownd closes plain unauthenticated
+///    QueryType requests over any network tunnel (not only LocalDevVPN), verify
+///    non-10.7 routes first with a random nonce echo through `10.7.0.1` to an
+///    in-process ephemeral listener (which a catch-all proxy TUN cannot reach), falling
+///    back to a framed lockdownd QueryType reply when port-specific forwarding is used.
 /// 2. Through the tunnel: a TCP connection, at most `timeout`. Through a working
 ///    tunnel it opens in milliseconds; over cellular data, where the tunnel does not
-///    work, it fails. Only alternative routes receive a QueryType request.
+///    work, it fails.
 enum LoopbackProbe {
     static let address = "10.7.0.1"
     static let port: UInt16 = 62078
@@ -124,14 +128,126 @@ enum LoopbackProbe {
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)
             guard err == 0 else { return done(false, "\(String(cString: strerror(err))) via \(route.interface)") }
         }
-        // The established LocalDevVPN transport closes plain QueryType requests.
-        // Keep its connect probe, but positively identify the service on other VPNs.
+        // iOS lockdownd closes plain QueryType requests over any network tunnel, not just
+        // LocalDevVPN. On alternative VPNs (e.g. Shadowrocket with 10.7.0.1 loopback),
+        // prove that 10.7.0.1 genuinely loops back to this device's own TCP stack via a
+        // random nonce echo to an ephemeral local listener, falling back to QueryType.
         if !route.isLocalDevVPN {
-            guard queryLockdown(fd, deadline: start + timeout) else {
-                return done(false, "lockdownd did not answer via \(route.interface)")
+            let echoDeadline = min(start + timeout, CFAbsoluteTimeGetCurrent() + max(0.05, timeout * 0.5))
+            let echoed = route.isVPN && verifyTunnelEcho(address: address, deadline: echoDeadline)
+            if !echoed, !queryLockdown(fd, deadline: start + timeout) {
+                return done(false, "lockdownd did not answer via \(route.interface) \(route.address)")
             }
         }
         return done(true, "connected via \(route.interface) \(route.address)")
+    }
+
+    /// Proves that traffic sent to `address` (10.7.0.1) loops back to this process on this
+    /// device rather than being swallowed by a catch-all user-space TUN proxy.
+    static func verifyTunnelEcho(address: String, deadline: CFAbsoluteTime, connectPortOverride: UInt16? = nil) -> Bool {
+        let srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard srv >= 0 else { return false }
+        defer { close(srv) }
+        var one: Int32 = 1
+        setsockopt(srv, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(srv, F_SETFL, fcntl(srv, F_GETFL, 0) | O_NONBLOCK)
+        var bindAddr = sockaddr_in()
+        bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        bindAddr.sin_family = sa_family_t(AF_INET)
+        bindAddr.sin_port = 0
+        bindAddr.sin_addr.s_addr = INADDR_ANY.bigEndian
+        let bound = withUnsafePointer(to: &bindAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(srv, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(srv, 1) == 0 else { return false }
+        var assigned = sockaddr_in()
+        var assignedLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &assigned) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(srv, $0, &assignedLen) }
+        }
+        guard named == 0, assigned.sin_port != 0 else { return false }
+
+        var dst = sockaddr_in()
+        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dst.sin_family = sa_family_t(AF_INET)
+        dst.sin_port = connectPortOverride.map(\.bigEndian) ?? assigned.sin_port
+        guard inet_pton(AF_INET, address, &dst.sin_addr) == 1 else { return false }
+
+        let cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard cli >= 0 else { return false }
+        defer { close(cli) }
+        setsockopt(cli, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(cli, F_SETFL, fcntl(cli, F_GETFL, 0) | O_NONBLOCK)
+        var cliConnected = connect(cli, &dst) == 0
+        if !cliConnected && errno != EINPROGRESS { return false }
+
+        var nonce = [UInt8](repeating: 0, count: 16)
+        arc4random_buf(&nonce, nonce.count)
+        var sent = 0
+        var received = [UInt8](repeating: 0, count: nonce.count)
+        var got = 0
+        var accepted: Int32 = -1
+        defer { if accepted >= 0 { close(accepted) } }
+
+        while got < nonce.count {
+            let remaining = deadline - CFAbsoluteTimeGetCurrent()
+            guard remaining > 0 else { return false }
+            var pfds: [pollfd] = []
+            if sent < nonce.count {
+                pfds.append(pollfd(fd: cli, events: Int16(POLLOUT), revents: 0))
+            }
+            if accepted < 0 {
+                pfds.append(pollfd(fd: srv, events: Int16(POLLIN), revents: 0))
+            } else {
+                pfds.append(pollfd(fd: accepted, events: Int16(POLLIN), revents: 0))
+            }
+            let ready = pfds.withUnsafeMutableBufferPointer {
+                poll($0.baseAddress, nfds_t($0.count), Int32(max(1, remaining * 1000)))
+            }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            guard ready > 0 else { return false }
+
+            for pfd in pfds where pfd.revents != 0 {
+                if pfd.fd == cli {
+                    if pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 { return false }
+                    if !cliConnected {
+                        var err: Int32 = 0
+                        var len = socklen_t(MemoryLayout<Int32>.size)
+                        getsockopt(cli, SOL_SOCKET, SO_ERROR, &err, &len)
+                        guard err == 0 else { return false }
+                        cliConnected = true
+                    }
+                    if sent < nonce.count {
+                        let n = nonce.withUnsafeBytes {
+                            Darwin.send(cli, $0.baseAddress!.advanced(by: sent), nonce.count - sent, 0)
+                        }
+                        if n < 0 && (errno == EAGAIN || errno == EINTR) { continue }
+                        guard n > 0 else { return false }
+                        sent += n
+                    }
+                } else if pfd.fd == srv {
+                    let peer = Darwin.accept(srv, nil, nil)
+                    if peer >= 0 {
+                        setsockopt(peer, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                        _ = fcntl(peer, F_SETFL, fcntl(peer, F_GETFL, 0) | O_NONBLOCK)
+                        accepted = peer
+                    }
+                } else if pfd.fd == accepted {
+                    let n = received.withUnsafeMutableBytes {
+                        Darwin.recv(accepted, $0.baseAddress!.advanced(by: got), nonce.count - got, 0)
+                    }
+                    if n < 0 && (errno == EAGAIN || errno == EINTR) { continue }
+                    guard n > 0 else { return false }
+                    got += n
+                }
+            }
+        }
+        return received == nonce
     }
 
     private static func queryLockdown(_ fd: Int32, deadline: CFAbsoluteTime) -> Bool {
