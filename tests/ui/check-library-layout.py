@@ -167,36 +167,48 @@ def ipad_rank(name: str):
     return 50
 
 
+def safe_run(*args, timeout=15):
+    try:
+        return subprocess.run(list(args), capture_output=True, text=True, timeout=timeout, check=False)
+    except Exception as exc:
+        print(f"safe_run {args} failed: {exc}", flush=True)
+        return None
+
+
+def reset_simulator_services():
+    safe_run('xcrun', 'simctl', 'shutdown', 'all', timeout=15)
+    safe_run('killall', '-9', 'Simulator', 'com.apple.CoreSimulator.CoreSimulatorService', 'launchd_sim', timeout=10)
+    time.sleep(2)
+
+
 def prepare_simulator_environment():
-    print('Selected Xcode:', output('xcode-select', '-p'), flush=True)
+    developer_dir = Path(output('xcode-select', '-p'))
+    print('Selected Xcode:', developer_dir, flush=True)
     subprocess.run(['xcodebuild', '-version'], check=False)
     first_launch = subprocess.run(['xcodebuild', '-checkFirstLaunchStatus'], capture_output=True, text=True)
     if first_launch.returncode != 0:
         print('Running xcodebuild -runFirstLaunch...', flush=True)
-        subprocess.run(['sudo', '-n', 'xcodebuild', '-runFirstLaunch'], check=False, timeout=120)
-    subprocess.run(['xcrun', 'simctl', 'shutdown', 'all'], capture_output=True, timeout=30, check=False)
-    subprocess.run(['killall', '-9', 'Simulator', 'com.apple.CoreSimulator.CoreSimulatorService'], capture_output=True, check=False)
-    time.sleep(2)
+        safe_run('sudo', '-n', 'xcodebuild', '-runFirstLaunch', timeout=120)
+    reset_simulator_services()
+    return developer_dir / 'Applications/Simulator.app'
 
 
 def log_simulator_diagnostics(device_udid: str):
     print(f'--- Simulator diagnostics for {device_udid} ---', flush=True)
-    subprocess.run(['xcrun', 'simctl', 'list', 'devices', 'booted'], check=False, timeout=15)
-    try:
-        proc = subprocess.run(
-            ['xcrun', 'simctl', 'spawn', device_udid, 'launchctl', 'list'],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        lines = [line for line in proc.stdout.splitlines() if 'install' in line or 'SpringBoard' in line or 'backboard' in line]
-        print('Matching launchd_sim services:', '\n'.join(lines[:20]) or '<none>', flush=True)
-    except Exception as exc:
-        print(f'launchctl list failed: {exc}', flush=True)
+    ps_proc = safe_run('ps', '-ax', '-o', 'pid,ppid,stat,etime,comm', timeout=10)
+    if ps_proc and ps_proc.stdout:
+        interesting = [
+            line for line in ps_proc.stdout.splitlines()
+            if any(k in line for k in ('CoreSimulator', 'Simulator', 'launchd_sim', 'installd', 'SpringBoard'))
+        ]
+        print('Simulator processes:\n' + ('\n'.join(interesting[:30]) or '<none>'), flush=True)
+    spawn_proc = safe_run('xcrun', 'simctl', 'spawn', device_udid, 'launchctl', 'list', timeout=8)
+    if spawn_proc and spawn_proc.stdout:
+        lines = [line for line in spawn_proc.stdout.splitlines() if any(k in line for k in ('install', 'SpringBoard', 'backboard'))]
+        print('Matching launchd_sim services:\n' + ('\n'.join(lines[:20]) or '<none>'), flush=True)
 
 
-prepare_simulator_environment()
+simulator_app = prepare_simulator_environment()
 
 runtimes = sorted(
     [item for item in json.loads(output('xcrun', 'simctl', 'list', 'runtimes', '--json'))['runtimes']
@@ -222,6 +234,7 @@ for runtime_item in runtimes:
     if candidates_for_runtime:
         chosen = candidates_for_runtime[0][1]
         candidates.append((runtime_item, chosen.get('deviceTypeIdentifier', chosen['name']), chosen['udid']))
+        continue
 
     supported = runtime_item.get('supportedDeviceTypes') or all_types
     ranked_types = []
@@ -248,27 +261,28 @@ for runtime_item, device_type, existing_udid in candidates[:4]:
         device = output('xcrun', 'simctl', 'create', 'iDeck UI Layout', device_type, runtime)
 
     try:
-        subprocess.run(['open', '-g', '-a', 'Simulator', '--args', '-CurrentDeviceUDID', device], check=False, timeout=15)
+        if simulator_app.exists():
+            safe_run('open', '-g', '-a', str(simulator_app), '--args', '-CurrentDeviceUDID', device, timeout=15)
         boot_proc = subprocess.run(['xcrun', 'simctl', 'boot', device], capture_output=True, text=True, timeout=60)
         if boot_proc.returncode != 0 and not any(s in (boot_proc.stderr or '') for s in ('current state: Booted', 'current state: Booting')):
             raise subprocess.CalledProcessError(boot_proc.returncode, boot_proc.args, boot_proc.stdout, boot_proc.stderr)
         subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, text=True, timeout=180)
+        print(f'+ xcrun simctl install {device} {app}', flush=True)
+        subprocess.run(['xcrun', 'simctl', 'install', device, str(app)], check=True, text=True, timeout=60)
         try:
             subprocess.run(
                 ['xcrun', 'simctl', 'status_bar', device, 'override', '--time', '12:10', '--batteryState', 'charged', '--batteryLevel', '100'],
-                timeout=12,
+                timeout=8,
                 check=False,
             )
         except subprocess.TimeoutExpired:
             print('Warning: simctl status_bar override timed out; continuing without status bar override', flush=True)
-        print(f'+ xcrun simctl install {device} {app}', flush=True)
-        subprocess.run(['xcrun', 'simctl', 'install', device, str(app)], check=True, text=True, timeout=90)
         reports = {}
         for name, flags in [('library', []), ('settings', ['--settings']),
                             ('settings-collapsed', ['--settings', '--collapsed-sidebar']),
                             ('settings-round-trip', ['--settings', '--round-trip']),
                             ('library-round-trip', ['--round-trip'])]:
-            subprocess.run(['xcrun', 'simctl', 'terminate', device, bundle], capture_output=True, timeout=20)
+            safe_run('xcrun', 'simctl', 'terminate', device, bundle, timeout=15)
             container = Path(output('xcrun', 'simctl', 'get_app_container', device, bundle, 'data'))
             report_path = container / 'Documents/layout.json'
             report_path.unlink(missing_ok=True)
@@ -291,11 +305,12 @@ for runtime_item, device_type, existing_udid in candidates[:4]:
         last_error = exc
         print(f"Simulator candidate {runtime_item['name']} ({device}) failed: {exc}", flush=True)
         log_simulator_diagnostics(device)
+        reset_simulator_services()
     finally:
-        subprocess.run(['xcrun', 'simctl', 'shutdown', device], capture_output=True, timeout=20, check=False)
-        subprocess.run(['killall', '-9', 'Simulator'], capture_output=True, check=False)
+        safe_run('xcrun', 'simctl', 'shutdown', device, timeout=15)
+        safe_run('killall', '-9', 'Simulator', timeout=10)
         if created_device:
-            subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True, timeout=20, check=False)
+            safe_run('xcrun', 'simctl', 'delete', device, timeout=15)
 
 assert selected_reports is not None, f'all simulator candidates failed; last error: {last_error}'
 reports = selected_reports
