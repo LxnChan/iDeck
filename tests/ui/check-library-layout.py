@@ -167,6 +167,37 @@ def ipad_rank(name: str):
     return 50
 
 
+def prepare_simulator_environment():
+    print('Selected Xcode:', output('xcode-select', '-p'), flush=True)
+    subprocess.run(['xcodebuild', '-version'], check=False)
+    first_launch = subprocess.run(['xcodebuild', '-checkFirstLaunchStatus'], capture_output=True, text=True)
+    if first_launch.returncode != 0:
+        print('Running xcodebuild -runFirstLaunch...', flush=True)
+        subprocess.run(['sudo', '-n', 'xcodebuild', '-runFirstLaunch'], check=False, timeout=120)
+    subprocess.run(['xcrun', 'simctl', 'shutdown', 'all'], capture_output=True, timeout=30, check=False)
+    subprocess.run(['killall', '-9', 'Simulator', 'com.apple.CoreSimulator.CoreSimulatorService'], capture_output=True, check=False)
+    time.sleep(2)
+
+
+def log_simulator_diagnostics(device_udid: str):
+    print(f'--- Simulator diagnostics for {device_udid} ---', flush=True)
+    subprocess.run(['xcrun', 'simctl', 'list', 'devices', 'booted'], check=False, timeout=15)
+    try:
+        proc = subprocess.run(
+            ['xcrun', 'simctl', 'spawn', device_udid, 'launchctl', 'list'],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        lines = [line for line in proc.stdout.splitlines() if 'install' in line or 'SpringBoard' in line or 'backboard' in line]
+        print('Matching launchd_sim services:', '\n'.join(lines[:20]) or '<none>', flush=True)
+    except Exception as exc:
+        print(f'launchctl list failed: {exc}', flush=True)
+
+
+prepare_simulator_environment()
+
 runtimes = sorted(
     [item for item in json.loads(output('xcrun', 'simctl', 'list', 'runtimes', '--json'))['runtimes']
      if item.get('isAvailable') and item['name'].startswith('iOS')],
@@ -177,88 +208,102 @@ runtimes = sorted(
 all_types = json.loads(output('xcrun', 'simctl', 'list', 'devicetypes', '--json'))['devicetypes']
 available_devices = json.loads(output('xcrun', 'simctl', 'list', 'devices', 'available', '--json'))['devices']
 
-runtime_item, device_type, existing_udid = None, None, None
-for candidate in runtimes:
+print('Available iOS runtimes:', ', '.join(f"{r['name']} ({r['identifier']})" for r in runtimes), flush=True)
+
+candidates = []
+for runtime_item in runtimes:
     candidates_for_runtime = []
-    for dev in available_devices.get(candidate['identifier'], []):
+    for dev in available_devices.get(runtime_item['identifier'], []):
         if dev.get('isAvailable', True):
             score = ipad_rank(dev.get('name', ''))
             if score is not None:
                 candidates_for_runtime.append((score, dev))
+    candidates_for_runtime.sort(key=lambda pair: pair[0], reverse=True)
     if candidates_for_runtime:
-        candidates_for_runtime.sort(key=lambda pair: pair[0], reverse=True)
         chosen = candidates_for_runtime[0][1]
-        runtime_item = candidate
-        device_type = chosen.get('deviceTypeIdentifier', chosen['name'])
-        existing_udid = chosen['udid']
-        break
+        candidates.append((runtime_item, chosen.get('deviceTypeIdentifier', chosen['name']), chosen['udid']))
 
-    supported = candidate.get('supportedDeviceTypes') or all_types
+    supported = runtime_item.get('supportedDeviceTypes') or all_types
     ranked_types = []
     for dt in supported:
         score = ipad_rank(dt.get('name', ''))
         if score is not None:
             ranked_types.append((score, dt))
+    ranked_types.sort(key=lambda pair: pair[0], reverse=True)
     if ranked_types:
-        ranked_types.sort(key=lambda pair: pair[0], reverse=True)
-        runtime_item = candidate
-        device_type = ranked_types[0][1]['identifier']
-        break
+        candidates.append((runtime_item, ranked_types[0][1]['identifier'], None))
 
-assert runtime_item is not None and device_type is not None, ('no compatible iPad Pro 11-inch runtime found', runtimes)
-runtime = runtime_item['identifier']
-created_device = existing_udid is None
-if existing_udid is not None:
-    device = existing_udid
-    print(f"Reusing simulator runtime: {runtime_item['name']} ({runtime}), device: {device_type} ({device})", flush=True)
-else:
-    print(f"Creating simulator runtime: {runtime_item['name']} ({runtime}), device: {device_type}", flush=True)
-    device = output('xcrun', 'simctl', 'create', 'iDeck UI Layout', device_type, runtime)
-try:
-    boot_proc = subprocess.run(['xcrun', 'simctl', 'boot', device], capture_output=True, text=True)
-    if boot_proc.returncode != 0 and 'current state: Booted' not in (boot_proc.stderr or ''):
-        raise subprocess.CalledProcessError(boot_proc.returncode, boot_proc.args, boot_proc.stdout, boot_proc.stderr)
-    run('xcrun', 'simctl', 'bootstatus', device, '-b')
+assert candidates, ('no compatible iPad Pro 11-inch runtime found', runtimes)
+
+selected_reports = None
+last_error = None
+for runtime_item, device_type, existing_udid in candidates[:4]:
+    runtime = runtime_item['identifier']
+    created_device = existing_udid is None
+    if existing_udid is not None:
+        device = existing_udid
+        print(f"Reusing simulator runtime: {runtime_item['name']} ({runtime}), device: {device_type} ({device})", flush=True)
+    else:
+        print(f"Creating simulator runtime: {runtime_item['name']} ({runtime}), device: {device_type}", flush=True)
+        device = output('xcrun', 'simctl', 'create', 'iDeck UI Layout', device_type, runtime)
+
     try:
-        subprocess.run(
-            ['xcrun', 'simctl', 'status_bar', device, 'override', '--time', '12:10', '--batteryState', 'charged', '--batteryLevel', '100'],
-            timeout=12,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        print('Warning: simctl status_bar override timed out; continuing without status bar override', flush=True)
-    run('xcrun', 'simctl', 'install', device, str(app))
-    reports = {}
-    for name, flags in [('library', []), ('settings', ['--settings']),
-                        ('settings-collapsed', ['--settings', '--collapsed-sidebar']),
-                        ('settings-round-trip', ['--settings', '--round-trip']),
-                        ('library-round-trip', ['--round-trip'])]:
-        subprocess.run(['xcrun', 'simctl', 'terminate', device, bundle], capture_output=True)
-        container = Path(output('xcrun', 'simctl', 'get_app_container', device, bundle, 'data'))
-        report_path = container / 'Documents/layout.json'
-        report_path.unlink(missing_ok=True)
-        run('xcrun', 'simctl', 'launch', device, bundle, *flags)
-        for _ in range(60):
-            if report_path.exists():
-                break
-            time.sleep(1)
-        assert report_path.exists(), f'{name}: no layout report from simulator'
-        report = json.loads(report_path.read_text())
-        reports[name] = report
-        shutil.copyfile(report_path, OUT / f'{name}.json')
-        png_path = OUT / f'{name}.png'
-        run('xcrun', 'simctl', 'io', device, 'screenshot', str(png_path))
-        png_w, png_h = ensure_landscape_upright(png_path, report)
-        assert png_w > png_h, (name, 'screenshot is not landscape', png_w, png_h)
-    for name, report in reports.items():
-        check(report, name)
-    library = reports['library']['frames']['app-identity']
-    for name in ['settings', 'settings-collapsed', 'settings-round-trip']:
-        header = reports[name]['frames']['app-identity']
-        assert abs(header['x'] - library['x']) <= 4, (name, 'header horizontal jump', library, header)
-        assert abs(header['y'] - library['y']) <= 4, (name, 'header vertical jump', library, header)
-    print('PASS: iPad landscape header alignment, Settings/Sort/Add order, return action, collapsed sidebar, and round trips')
-finally:
-    subprocess.run(['xcrun', 'simctl', 'shutdown', device], capture_output=True)
-    if created_device:
-        subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True)
+        subprocess.run(['open', '-g', '-a', 'Simulator', '--args', '-CurrentDeviceUDID', device], check=False, timeout=15)
+        boot_proc = subprocess.run(['xcrun', 'simctl', 'boot', device], capture_output=True, text=True, timeout=60)
+        if boot_proc.returncode != 0 and not any(s in (boot_proc.stderr or '') for s in ('current state: Booted', 'current state: Booting')):
+            raise subprocess.CalledProcessError(boot_proc.returncode, boot_proc.args, boot_proc.stdout, boot_proc.stderr)
+        subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, text=True, timeout=180)
+        try:
+            subprocess.run(
+                ['xcrun', 'simctl', 'status_bar', device, 'override', '--time', '12:10', '--batteryState', 'charged', '--batteryLevel', '100'],
+                timeout=12,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            print('Warning: simctl status_bar override timed out; continuing without status bar override', flush=True)
+        print(f'+ xcrun simctl install {device} {app}', flush=True)
+        subprocess.run(['xcrun', 'simctl', 'install', device, str(app)], check=True, text=True, timeout=90)
+        reports = {}
+        for name, flags in [('library', []), ('settings', ['--settings']),
+                            ('settings-collapsed', ['--settings', '--collapsed-sidebar']),
+                            ('settings-round-trip', ['--settings', '--round-trip']),
+                            ('library-round-trip', ['--round-trip'])]:
+            subprocess.run(['xcrun', 'simctl', 'terminate', device, bundle], capture_output=True, timeout=20)
+            container = Path(output('xcrun', 'simctl', 'get_app_container', device, bundle, 'data'))
+            report_path = container / 'Documents/layout.json'
+            report_path.unlink(missing_ok=True)
+            run('xcrun', 'simctl', 'launch', device, bundle, *flags)
+            for _ in range(60):
+                if report_path.exists():
+                    break
+                time.sleep(1)
+            assert report_path.exists(), f'{name}: no layout report from simulator'
+            report = json.loads(report_path.read_text())
+            reports[name] = report
+            shutil.copyfile(report_path, OUT / f'{name}.json')
+            png_path = OUT / f'{name}.png'
+            run('xcrun', 'simctl', 'io', device, 'screenshot', str(png_path))
+            png_w, png_h = ensure_landscape_upright(png_path, report)
+            assert png_w > png_h, (name, 'screenshot is not landscape', png_w, png_h)
+        selected_reports = reports
+        break
+    except Exception as exc:
+        last_error = exc
+        print(f"Simulator candidate {runtime_item['name']} ({device}) failed: {exc}", flush=True)
+        log_simulator_diagnostics(device)
+    finally:
+        subprocess.run(['xcrun', 'simctl', 'shutdown', device], capture_output=True, timeout=20, check=False)
+        subprocess.run(['killall', '-9', 'Simulator'], capture_output=True, check=False)
+        if created_device:
+            subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True, timeout=20, check=False)
+
+assert selected_reports is not None, f'all simulator candidates failed; last error: {last_error}'
+reports = selected_reports
+for name, report in reports.items():
+    check(report, name)
+library = reports['library']['frames']['app-identity']
+for name in ['settings', 'settings-collapsed', 'settings-round-trip']:
+    header = reports[name]['frames']['app-identity']
+    assert abs(header['x'] - library['x']) <= 4, (name, 'header horizontal jump', library, header)
+    assert abs(header['y'] - library['y']) <= 4, (name, 'header vertical jump', library, header)
+print('PASS: iPad landscape header alignment, Settings/Sort/Add order, return action, collapsed sidebar, and round trips')
