@@ -157,12 +157,25 @@ run('xcrun', '--sdk', 'iphonesimulator', 'swiftc', '-parse-as-library', '-sdk', 
     '-target', 'arm64-apple-ios17.0-simulator', '-module-cache-path', str(OUT / 'module-cache'),
     str(swift), '-o', str(app / 'LibraryLayoutSmoke'))
 run('codesign', '--force', '--sign', '-', str(app))
-runtimes = [item for item in json.loads(output('xcrun', 'simctl', 'list', 'runtimes', '--json'))['runtimes']
-            if item.get('isAvailable') and item['name'].startswith('iOS')]
-runtime_item = max(runtimes, key=lambda item: tuple(int(part) for part in item['version'].split('.')))
+runtimes = sorted(
+    [item for item in json.loads(output('xcrun', 'simctl', 'list', 'runtimes', '--json'))['runtimes']
+     if item.get('isAvailable') and item['name'].startswith('iOS')],
+    key=lambda item: (tuple(int(part) for part in item['version'].split('.')),
+                      len(item.get('supportedDeviceTypes', []))),
+    reverse=True,
+)
+all_types = json.loads(output('xcrun', 'simctl', 'list', 'devicetypes', '--json'))['devicetypes']
+runtime_item, device_type = None, None
+for candidate in runtimes:
+    supported = candidate.get('supportedDeviceTypes') or all_types
+    match = next((dt for dt in reversed(supported)
+                  if 'iPad Pro 11-inch' in dt['name'] or 'iPad Pro (11-inch)' in dt['name']), None)
+    if match is not None:
+        runtime_item = candidate
+        device_type = match['identifier']
+        break
+assert runtime_item is not None and device_type is not None, ('no compatible iPad Pro 11-inch runtime found', runtimes)
 runtime = runtime_item['identifier']
-types = json.loads(output('xcrun', 'simctl', 'list', 'devicetypes', '--json'))['devicetypes']
-device_type = next(item['identifier'] for item in reversed(types) if 'iPad Pro 11-inch' in item['name'] or 'iPad Pro (11-inch)' in item['name'])
 print(f"Using simulator runtime: {runtime_item['name']} ({runtime}), device: {device_type}", flush=True)
 device = output('xcrun', 'simctl', 'create', 'iDeck UI Layout', device_type, runtime)
 try:
