@@ -198,6 +198,12 @@ STORE_DRIVER = STORE_DRIVER.replace("TOKEN_STORE", store.replace("import Securit
 SESSION_DRIVER = r'''
 import Foundation
 import Observation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+extension Data { func gunzip(expectedSize: Int) -> Data? { nil } }
 @MainActor enum SteamSignIn {
     static var token = "old"
     static func credentialsForDock() -> (accountName: String, refreshToken: String)? { ("fixture", token) }
@@ -292,7 +298,7 @@ SESSION_SOURCES
 parts = [(APP / ("SwiftSteam/Core/" + name)).read_text(encoding="utf-8") for name in ["SteamProtocol.swift", "SteamError.swift", "SteamMessageCodec.swift", "SteamCMSession.swift", "LicenseListBox.swift"]]
 parts.append((APP / "SwiftSteam/Proto/SteamProtoMessages.swift").read_text(encoding="utf-8"))
 # Accelerate the actual timeout, keeping the relative order deterministic.
-parts.append(session.replace("20_000_000_000", "120_000_000"))
+parts.append(session.split("// MARK: - Data Extensions")[0].replace("20_000_000_000", "120_000_000"))
 SESSION_DRIVER = SESSION_DRIVER.replace("SESSION_SOURCES", "\n".join(parts))
 
 with tempfile.TemporaryDirectory(prefix="ideck-steam-refresh-") as temporary:
