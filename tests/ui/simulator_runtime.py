@@ -32,8 +32,19 @@ def wait_for_runtime_mounts(out, timeout=180, stable_seconds=30):
     stable_since = None
     previous = None
     while time.monotonic() < deadline:
-        result = subprocess.run(['xcrun', 'simctl', 'runtime', 'list', '--json'],
-                                capture_output=True, text=True, check=True, timeout=30)
+        try:
+            result = subprocess.run(['xcrun', 'simctl', 'runtime', 'list', '--json'],
+                                    capture_output=True, text=True, check=True, timeout=10)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+            print(f'Simulator runtime query failed; restarting the user simulator services: {exc}',
+                  flush=True)
+            subprocess.run(['killall', '-9', 'Simulator', 'CoreSimulatorService',
+                            'SimLaunchHost.arm64', 'launchd_sim'],
+                           capture_output=True, text=True, check=False, timeout=10)
+            stable_since = None
+            previous = None
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
+            continue
         (out / 'runtime-images.json').write_text(result.stdout, encoding='utf-8')
         images = json.loads(result.stdout)
         snapshot = sorted((key, item.get('state'), item.get('mountPath'))

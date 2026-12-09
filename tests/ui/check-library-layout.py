@@ -178,7 +178,8 @@ def safe_run(*args, timeout=15):
 
 def reset_simulator_services():
     safe_run('xcrun', 'simctl', 'shutdown', 'all', timeout=15)
-    safe_run('killall', '-9', 'Simulator', 'com.apple.CoreSimulator.CoreSimulatorService', 'launchd_sim', timeout=10)
+    safe_run('killall', '-9', 'Simulator', 'com.apple.CoreSimulator.CoreSimulatorService',
+             'SimLaunchHost.arm64', 'launchd_sim', timeout=10)
 
 
 def prepare_simulator_environment():
@@ -320,7 +321,11 @@ for runtime_item, device_type, existing_udid in candidates[:4]:
         print(f"Simulator candidate {runtime_item['name']} ({device}) failed: {exc}", flush=True)
         log_simulator_diagnostics(device)
         reset_simulator_services()
-        wait_for_runtime_mounts(OUT)
+        try:
+            wait_for_runtime_mounts(OUT)
+        except Exception as recovery_error:
+            print(f'Simulator runtime recovery did not finish before the next candidate: {recovery_error}',
+                  flush=True)
     finally:
         safe_run('xcrun', 'simctl', 'shutdown', device, timeout=15)
         safe_run('killall', '-9', 'Simulator', timeout=10)

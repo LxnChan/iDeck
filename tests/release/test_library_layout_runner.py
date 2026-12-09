@@ -72,6 +72,29 @@ class SimulatorImageChecks(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.run_wait([{'ios': image('Copying', None)}], timeout=15)
 
+    def test_runtime_query_timeout_restarts_services_and_retries(self):
+        elapsed = [0]
+        calls = [0]
+
+        def query(args, **kwargs):
+            if args[:4] == ['xcrun', 'simctl', 'runtime', 'list']:
+                calls[0] += 1
+                if calls[0] == 1:
+                    raise runner.subprocess.TimeoutExpired(args, kwargs['timeout'])
+                return SimpleNamespace(stdout=json.dumps({'ios': image()}))
+            return SimpleNamespace(stdout='')
+
+        def advance(seconds):
+            elapsed[0] += seconds
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(runner.subprocess, 'run', side_effect=query), \
+                 patch.object(runner.time, 'monotonic', side_effect=lambda: elapsed[0]), \
+                 patch.object(runner.time, 'sleep', side_effect=advance), \
+                 patch.object(runner, 'runtime_mounts_ready', return_value=True):
+                runner.wait_for_runtime_mounts(Path(directory), timeout=60, stable_seconds=10)
+        self.assertGreaterEqual(calls[0], 3)
+
 
 if __name__ == '__main__':
     unittest.main()
