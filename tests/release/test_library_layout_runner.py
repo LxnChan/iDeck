@@ -16,8 +16,9 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
-def image(state='Ready', path='/runtime/iOS'):
-    return {'state': state, 'mountPath': path}
+def image(state='Ready', path='/runtime/iOS', platform='iphonesimulator'):
+    return {'state': state, 'mountPath': path,
+            'platformIdentifier': f'com.apple.platform.{platform}'}
 
 
 class SimulatorImageChecks(unittest.TestCase):
@@ -27,7 +28,13 @@ class SimulatorImageChecks(unittest.TestCase):
 
     def test_replacement_on_another_platform_prevents_boot(self):
         self.assertFalse(runner.runtime_mounts_ready(
-            {'ios': image(), 'watchos': image('Copying', None)}, lambda path: True))
+            {'ios': image(), 'watchos': image('Copying', None, 'watchsimulator')}, lambda path: True))
+
+    def test_stale_ready_registration_on_another_platform_does_not_block_ios(self):
+        self.assertTrue(runner.runtime_mounts_ready({
+            'ios': image(),
+            'watchos': image(path='/unmounted/watchOS', platform='watchsimulator'),
+        }, lambda path: path == '/runtime/iOS'))
 
     def test_ready_but_unmounted_or_empty_inventory_prevents_boot(self):
         self.assertFalse(runner.runtime_mounts_ready({'ios': image()}, lambda path: False))

@@ -8,17 +8,20 @@ import time
 
 
 def runtime_mounts_ready(images, mounted=os.path.ismount):
-    """Ignore unusable duplicates, but wait for every usable image to mount.
+    """Wait for image migration to finish and for iOS images to mount.
 
     CoreSimulator shares its image daemon across platforms. Even an unrelated
     watchOS image being replaced can invalidate the iOS launch service.
     """
-    usable = [image for image in images.values() if image.get('state') != 'Unusable']
-    return bool(usable) and all(
-        image.get('state') == 'Ready'
-        and bool(image.get('mountPath')) and mounted(image['mountPath'])
-        for image in usable
-    )
+    if any(image.get('state') not in ('Ready', 'Unusable') for image in images.values()):
+        return False
+    ios_images = [image for image in images.values()
+                  if image.get('platformIdentifier') == 'com.apple.platform.iphonesimulator'
+                  and image.get('state') == 'Ready']
+    # Other platforms can retain an unmounted Ready registration alongside a
+    # mounted replacement after cleanup. They must not gate an iOS test.
+    return bool(ios_images) and all(bool(image.get('mountPath')) and mounted(image['mountPath'])
+                                    for image in ios_images)
 
 
 def wait_for_runtime_mounts(out, timeout=180, stable_seconds=30):
