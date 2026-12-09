@@ -74,10 +74,15 @@ def bash_executable():
 
 
 class BuildIPAWorkflowChecks(unittest.TestCase):
-    def test_only_normal_build_remains(self):
+    def test_normal_build_and_required_layout_are_independent(self):
         workflow = (ROOT / ".github/workflows/build-ipa.yml").read_text(encoding="utf-8")
         jobs = workflow.split("\njobs:\n", 1)[1]
-        self.assertEqual(re.findall(r"^  ([\w-]+):\s*$", jobs, re.MULTILINE), ["build"])
+        self.assertEqual(re.findall(r"^  ([\w-]+):\s*$", jobs, re.MULTILINE), ["layout", "build"])
+        layout, build = jobs.split("\n  build:\n", 1)
+        self.assertIn("runs-on: macos-26", layout)
+        self.assertIn("runs-on: xcode-27", build)
+        self.assertNotIn("continue-on-error", layout)
+        self.assertNotIn("needs:", build)
         self.assertNotRegex(jobs, r"(?m)^    if:", msg="The normal build must not be profile-gated")
         self.assertIn("  group: build-ipa-${{ github.ref }}\n", workflow)
         for retired in ("runtime_profile", "runtime223", "build223", "build-runtime223.py"):
