@@ -191,6 +191,10 @@ def prepare_simulator_environment():
         print('Running xcodebuild -runFirstLaunch...', flush=True)
         safe_run('sudo', '-n', 'xcodebuild', '-runFirstLaunch', timeout=120)
     wait_for_runtime_mounts(OUT)
+    # Hosted images may boot their provisioned devices before runtime cleanup.
+    # Retire those launch hosts only after image migration has settled.
+    reset_simulator_services()
+    wait_for_runtime_mounts(OUT)
 
 
 def log_simulator_diagnostics(device_udid: str):
@@ -250,7 +254,7 @@ for runtime_item in runtimes:
     candidates_for_runtime.sort(key=lambda pair: pair[0], reverse=True)
     if candidates_for_runtime:
         chosen = candidates_for_runtime[0][1]
-        candidates.append((runtime_item, chosen.get('deviceTypeIdentifier', chosen['name']), chosen['udid']))
+        candidates.append((runtime_item, chosen.get('deviceTypeIdentifier', chosen['name']), None))
         continue
 
     supported = runtime_item.get('supportedDeviceTypes') or all_types
