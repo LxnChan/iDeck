@@ -84,23 +84,20 @@ def image_dimensions(path):
     return width, height
 
 
-def ensure_landscape_upright(path, report):
+def check_window_capture(path, report):
     width, height = image_dimensions(path)
-    if width <= height:
-        top = report.get('topFixed') or {}
-        fixed = report.get('fixedScreen') or {}
-        if fixed.get('width', 0) > 0 and top.get('x', -1) >= 0:
-            angle = '90' if top['x'] < 20 else '270' if top['x'] > fixed['width'] - 20 else '90'
-        else:
-            angle = '90'
-        run('sips', '-r', angle, str(path))
-        width, height = image_dimensions(path)
+    scale = report['captureScale']
+    assert report['captureMethod'] == 'UIWindow.drawHierarchy', report
+    assert abs(width - report['window']['width'] * scale) <= 1, (width, report)
+    assert abs(height - report['window']['height'] * scale) <= 1, (height, report)
     return width, height
 
 
 def check(report, name):
     assert report['window']['width'] > report['window']['height'], (name, 'window is not landscape', report['window'])
     frames = report['frames']
+    for identifier in ['app-identity', 'app-identity-title', 'app-identity-build']:
+        assert identifier in report['visibleFrames'], (name, 'identity missing from visible hierarchy', identifier, report)
     header = frames['app-identity']
     title = frames['app-identity-title']
     build = frames['app-identity-build']
@@ -308,6 +305,8 @@ for runtime_item, device_type, existing_udid in candidates[:4]:
             container = Path(output('xcrun', 'simctl', 'get_app_container', device, bundle, 'data'))
             report_path = container / 'Documents/layout.json'
             report_path.unlink(missing_ok=True)
+            capture_path = container / 'Documents/layout.png'
+            capture_path.unlink(missing_ok=True)
             run('xcrun', 'simctl', 'launch', device, bundle, *flags)
             for _ in range(60):
                 if report_path.exists():
@@ -318,8 +317,8 @@ for runtime_item, device_type, existing_udid in candidates[:4]:
             reports[name] = report
             shutil.copyfile(report_path, OUT / f'{name}.json')
             png_path = OUT / f'{name}.png'
-            run('xcrun', 'simctl', 'io', device, 'screenshot', str(png_path))
-            png_w, png_h = ensure_landscape_upright(png_path, report)
+            shutil.copyfile(capture_path, png_path)
+            png_w, png_h = check_window_capture(png_path, report)
             assert png_w > png_h, (name, 'screenshot is not landscape', png_w, png_h)
         selected_reports = reports
         break

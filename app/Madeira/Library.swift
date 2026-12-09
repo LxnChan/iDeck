@@ -2860,7 +2860,9 @@ struct LibraryView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .navigationSplitViewColumnWidth(min: 320, ideal: 340, max: 380)
                 .toolbar(removing: .sidebarToggle)
-                .toolbar { LibraryAppHeader() }
+                .toolbar {
+                    if tab == 1 && settingsColumns != .detailOnly { LibraryAppHeader() }
+                }
         } detail: {
             NavigationStack(path: $settingsPath) {
                 Group {
@@ -2877,6 +2879,7 @@ struct LibraryView: View {
                         settingsSelection
                             .navigationTitle("")
                             .toolbar {
+                                if settingsColumns == .detailOnly { LibraryAppHeader() }
                                 ToolbarItem(placement: .topBarTrailing) {
                                     Button {
                                         settingsColumns = settingsColumns == .detailOnly ? .all : .detailOnly

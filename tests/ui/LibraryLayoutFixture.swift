@@ -76,6 +76,7 @@ private struct NativeMeasure: UIViewRepresentable {
         }
         var bars: [[String: CGFloat]] = []
         var buttons: [[String: Any]] = []
+        var visibleFrames: [String: CGRect] = [:]
         func walk(_ view: UIView) {
             guard !view.isHidden, view.alpha > 0.01 else { return }
             let frame = view.convert(view.bounds, to: window)
@@ -83,7 +84,7 @@ private struct NativeMeasure: UIViewRepresentable {
             // Prefer markers in the actual visible hierarchy at capture time.
             if let marker = view as? MeasuredView, frame.intersects(window.bounds),
                frame.width > 0, frame.height > 0 {
-                frames[marker.measurementID] = frame
+                visibleFrames[marker.measurementID] = frame
             }
             if let bar = view as? UINavigationBar, !bar.isHidden { bars.append(rect(frame)) }
             if let button = view as? UIButton {
@@ -94,13 +95,27 @@ private struct NativeMeasure: UIViewRepresentable {
             for child in view.subviews { walk(child) }
         }
         walk(window)
+        let measuredFrames = frames.merging(visibleFrames) { _, visible in visible }
         let fixedBounds = window.screen.fixedCoordinateSpace.bounds
         let topFixed = window.convert(CGPoint(x: window.bounds.midX, y: 0), to: window.screen.fixedCoordinateSpace)
+        // Capture the rendered window in its own coordinate space. A headless
+        // simulator's physical display can remain portrait after scene rotation.
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = window.screen.scale
+        let renderer = UIGraphicsImageRenderer(bounds: window.bounds, format: format)
+        var rendered = false
+        let screenshot = renderer.image { _ in
+            rendered = window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        guard rendered, let png = screenshot.pngData(),
+              (try? png.write(to: directory.appendingPathComponent("layout.png"), options: .atomic)) != nil else { return }
         let report: [String: Any] = ["window": rect(window.bounds), "safeTop": window.safeAreaInsets.top,
             "fixedScreen": rect(fixedBounds), "topFixed": ["x": topFixed.x, "y": topFixed.y],
-            "frames": frames.mapValues(rect), "navigationBars": bars, "buttons": buttons]
-        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("layout.json")
+            "frames": measuredFrames.mapValues(rect), "visibleFrames": visibleFrames.mapValues(rect),
+            "captureScale": format.scale, "captureMethod": "UIWindow.drawHierarchy",
+            "navigationBars": bars, "buttons": buttons]
+        let url = directory.appendingPathComponent("layout.json")
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: url, options: .atomic)
         }

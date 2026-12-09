@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
-"""Exercise simulator image replacement without starting a macOS simulator."""
+"""Exercise layout evidence and simulator recovery without a macOS simulator."""
+import ast
+from copy import deepcopy
 import importlib.util
 import json
 from pathlib import Path
@@ -19,6 +21,45 @@ spec.loader.exec_module(runner)
 def image(state='Ready', path='/runtime/iOS', platform='iphonesimulator'):
     return {'state': state, 'mountPath': path,
             'platformIdentifier': f'com.apple.platform.{platform}'}
+
+
+class LayoutEvidenceChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = (ROOT / 'tests/ui/check-library-layout.py').read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {'check', 'toolbar_control', 'check_window_capture'}]
+        cls.checks = {}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), '<layout checks>', 'exec'), cls.checks)
+
+    def report(self):
+        def rect(x, y, width, height):
+            return dict(x=x, y=y, width=width, height=height)
+        identity = {'app-identity': rect(14, 34, 150, 42),
+                    'app-identity-title': rect(26, 35, 58, 26),
+                    'app-identity-build': rect(26, 62, 109, 14)}
+        return dict(window=rect(0, 0, 1210, 834), safeTop=32,
+                    frames={**identity, 'settings-done': rect(1140, 36, 56, 36)},
+                    visibleFrames=deepcopy(identity),
+                    navigationBars=[rect(0, 32, 1210, 54)], buttons=[],
+                    captureScale=2, captureMethod='UIWindow.drawHierarchy')
+
+    def test_visible_settings_header_passes(self):
+        self.checks['check'](self.report(), 'settings-collapsed')
+
+    def test_stale_frames_cannot_replace_a_missing_header(self):
+        report = self.report()
+        report['visibleFrames'] = {}
+        with self.assertRaisesRegex(AssertionError, 'identity missing from visible hierarchy'):
+            self.checks['check'](report, 'settings-collapsed')
+
+    def test_capture_must_match_the_landscape_window(self):
+        with patch.dict(self.checks, image_dimensions=lambda path: (2420, 1668)):
+            self.assertEqual(self.checks['check_window_capture']('capture.png', self.report()), (2420, 1668))
+        with patch.dict(self.checks, image_dimensions=lambda path: (1668, 2420)):
+            with self.assertRaises(AssertionError):
+                self.checks['check_window_capture']('capture.png', self.report())
 
 
 class SimulatorImageChecks(unittest.TestCase):
