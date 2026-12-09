@@ -1,0 +1,61 @@
+Wine ntdll: preserve the ARM64EC C++ exception runtime pair after installers.
+
+Retain LGPL-2.1-or-later and all existing source notices.
+The launch overlay's exception-runtime exclusions must also cover mixed-arch
+children and same-session redistributable replacements, including ARM64X DLLs
+that pass the binary architecture check. Other VC runtimes retain their normal
+load policy; native ARM64 and WoW64 are unchanged.
+
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3966,6 +3966,31 @@
+     return FALSE;
+ }
+ 
++#ifdef __arm64ec__
++/* These two DLLs form the native C++ exception boundary. The launch-time
++ * overlay already keeps Wine's pair, but a redistributable can replace
++ * system32 while the session is running. Its ARM64X vcruntime is accepted
++ * as compatible with an x64 child, bypassing the mixed-architecture retry
++ * and mixing Microsoft's exception implementation with Wine's msvcp140.
++ * Resolve the pair from the immutable ARM64EC farm on every load instead.
++ * Do not apply this to the native ARM64 or WoW64 loader. */
++static const WCHAR *madeira_builtin_vcrt_name( const WCHAR *name )
++{
++    static const WCHAR * const names[] = { L"msvcp140.dll", L"vcruntime140.dll" };
++    const WCHAR *base = name, *p;
++    unsigned int i;
++
++    for (p = name; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        size_t len = wcslen( names[i] ) - 4;
++        if (!wcsicmp( base, names[i] ) ||
++            (wcslen( base ) == len && !wcsnicmp( base, names[i], len ))) return names[i];
++    }
++    return NULL;
++}
++#endif
++
+ /***********************************************************************
+  *	find_dll_file
+  *
+@@ -3978,6 +4003,18 @@
+     WCHAR *fullname = NULL;
+     NTSTATUS status;
+     ULONG wow64_old_value = 0;
++#ifdef __arm64ec__
++    WCHAR vcrt_path[MAX_PATH];
++    const WCHAR *vcrt_name = madeira_builtin_vcrt_name( libname );
++
++    if (vcrt_name)
++    {
++        wcscpy( vcrt_path, L"C:\\windows\\sysx64\\" );
++        wcscat( vcrt_path, vcrt_name );
++        TRACE( "C++ exception runtime: %s -> %s\n", debugstr_w(libname), debugstr_w(vcrt_path) );
++        libname = vcrt_path;
++    }
++#endif
+ 
+     *pwm = NULL;
+     *redirected = FALSE;
