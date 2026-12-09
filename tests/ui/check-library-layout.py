@@ -285,9 +285,9 @@ for runtime_item, device_type, existing_udid in candidates[:4]:
         boot_proc = subprocess.run(['xcrun', 'simctl', 'boot', device], capture_output=True, text=True, timeout=60)
         if boot_proc.returncode != 0 and not any(s in (boot_proc.stderr or '') for s in ('current state: Booted', 'current state: Booting')):
             raise subprocess.CalledProcessError(boot_proc.returncode, boot_proc.args, boot_proc.stdout, boot_proc.stderr)
-        subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, text=True, timeout=180)
+        subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, text=True, timeout=300)
         print(f'+ xcrun simctl install {device} {app}', flush=True)
-        subprocess.run(['xcrun', 'simctl', 'install', device, str(app)], check=True, text=True, timeout=60)
+        subprocess.run(['xcrun', 'simctl', 'install', device, str(app)], check=True, text=True, timeout=300)
         try:
             subprocess.run(
                 ['xcrun', 'simctl', 'status_bar', device, 'override', '--time', '12:10', '--batteryState', 'charged', '--batteryLevel', '100'],
