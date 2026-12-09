@@ -141,11 +141,7 @@ jobs:
           echo "::endgroup::"
 
       - name: Check native iPad navigation layout
-        # GitHub's Xcode 27 runners can occasionally leave CoreSimulator
-        # unresponsive even though the app and all policy checks are healthy.
-        # Keep the diagnostic artifact, but do not block IPA packaging on that
-        # runner service failure.
-        continue-on-error: true
+        timeout-minutes: 25
         run: python3 -B tests/ui/check-library-layout.py
 
       - name: Upload navigation layout screenshots
@@ -156,6 +152,7 @@ jobs:
           path: |
             output/ui-layout/*.png
             output/ui-layout/*.json
+            output/ui-layout/*.log
             output/ui-layout/Fixture.swift
           retention-days: 7
           if-no-files-found: ignore

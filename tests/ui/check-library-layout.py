@@ -9,6 +9,7 @@ import plistlib
 import shutil
 import subprocess
 import time
+from simulator_runtime import wait_for_runtime_mounts
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'output/ui-layout'
@@ -178,7 +179,6 @@ def safe_run(*args, timeout=15):
 def reset_simulator_services():
     safe_run('xcrun', 'simctl', 'shutdown', 'all', timeout=15)
     safe_run('killall', '-9', 'Simulator', 'com.apple.CoreSimulator.CoreSimulatorService', 'launchd_sim', timeout=10)
-    time.sleep(2)
 
 
 def prepare_simulator_environment():
@@ -189,12 +189,24 @@ def prepare_simulator_environment():
     if first_launch.returncode != 0:
         print('Running xcodebuild -runFirstLaunch...', flush=True)
         safe_run('sudo', '-n', 'xcodebuild', '-runFirstLaunch', timeout=120)
-    reset_simulator_services()
-    return developer_dir / 'Applications/Simulator.app'
+    wait_for_runtime_mounts(OUT)
 
 
 def log_simulator_diagnostics(device_udid: str):
     print(f'--- Simulator diagnostics for {device_udid} ---', flush=True)
+    for name, args in [
+        ('runtime-images', ['xcrun', 'simctl', 'runtime', 'list', '--json']),
+        ('mounts', ['mount']),
+        ('memory', ['vm_stat']),
+        ('runtime-service', ['/usr/bin/log', 'show', '--last', '10m', '--style', 'compact',
+                             '--predicate', 'process == "simdiskimaged" OR process == "cryptexd"']),
+    ]:
+        result = safe_run(*args, timeout=15)
+        if result:
+            (OUT / f'{name}-{device_udid}.log').write_text(result.stdout + result.stderr, encoding='utf-8')
+    core_log = Path.home() / 'Library/Logs/CoreSimulator/CoreSimulator.log'
+    if core_log.is_file():
+        shutil.copyfile(core_log, OUT / f'CoreSimulator-{device_udid}.log')
     ps_proc = safe_run('ps', '-ax', '-o', 'pid,ppid,stat,etime,comm', timeout=10)
     if ps_proc and ps_proc.stdout:
         interesting = [
@@ -208,7 +220,11 @@ def log_simulator_diagnostics(device_udid: str):
         print('Matching launchd_sim services:\n' + ('\n'.join(lines[:20]) or '<none>'), flush=True)
 
 
-simulator_app = prepare_simulator_environment()
+try:
+    prepare_simulator_environment()
+except Exception:
+    log_simulator_diagnostics('startup')
+    raise
 
 runtimes = sorted(
     [item for item in json.loads(output('xcrun', 'simctl', 'list', 'runtimes', '--json'))['runtimes']
@@ -261,8 +277,6 @@ for runtime_item, device_type, existing_udid in candidates[:4]:
         device = output('xcrun', 'simctl', 'create', 'iDeck UI Layout', device_type, runtime)
 
     try:
-        if simulator_app.exists():
-            safe_run('open', '-g', '-a', str(simulator_app), '--args', '-CurrentDeviceUDID', device, timeout=15)
         boot_proc = subprocess.run(['xcrun', 'simctl', 'boot', device], capture_output=True, text=True, timeout=60)
         if boot_proc.returncode != 0 and not any(s in (boot_proc.stderr or '') for s in ('current state: Booted', 'current state: Booting')):
             raise subprocess.CalledProcessError(boot_proc.returncode, boot_proc.args, boot_proc.stdout, boot_proc.stderr)
@@ -306,6 +320,7 @@ for runtime_item, device_type, existing_udid in candidates[:4]:
         print(f"Simulator candidate {runtime_item['name']} ({device}) failed: {exc}", flush=True)
         log_simulator_diagnostics(device)
         reset_simulator_services()
+        wait_for_runtime_mounts(OUT)
     finally:
         safe_run('xcrun', 'simctl', 'shutdown', device, timeout=15)
         safe_run('killall', '-9', 'Simulator', timeout=10)
