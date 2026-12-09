@@ -119,6 +119,7 @@ jobs:
           python3 -B tests/host/check-download-recovery.py --require-swift
           python3 -B tests/host/check-steam-cdn.py --require-swift
           python3 -B tests/host/check-network-session-lifetime.py --require-swift
+          python3 -B tests/host/check-steam-artwork.py --require-swift
           python3 -B tests/host/check-steam-games.py
           python3 -B tests/host/check-dock-contract.py
           python3 -B tests/host/check-syscall-bus-recovery.py --require-native

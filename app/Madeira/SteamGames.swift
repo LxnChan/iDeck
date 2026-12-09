@@ -793,21 +793,23 @@ actor SteamArtworkStore {
 
     private func acquireSession() async -> URLSession {
         activeFetches += 1
-        let proxyKey = await MainActor.run {
+        let (proxyKey, config) = await MainActor.run {
             let proxy = NetworkProxySettings.shared
-            return proxy.isAppActive ? "\(proxy.type):\(proxy.cleanHost):\(proxy.port)" : "direct"
-        }
-        if let burstSession, burstProxyKey == proxyKey {
-            return burstSession
-        }
-        burstSession?.finishTasksAndInvalidate()
-        let created = await MainActor.run { () -> URLSession in
+            let key = proxy.isAppActive ? "\(proxy.type):\(proxy.cleanHost):\(proxy.port)" : "direct"
             let config = URLSessionConfiguration.default
             config.timeoutIntervalForRequest = 15
             config.timeoutIntervalForResource = 25
             config.httpMaximumConnectionsPerHost = 6
-            return NetworkProxySettings.shared.makeSession(configuration: config)
+            proxy.apply(to: config)
+            return (key, config)
         }
+        // Keep the pool lookup and creation in one actor turn. Suspending between
+        // them lets overlapping cover requests create and abandon separate pools.
+        if let burstSession, burstProxyKey == proxyKey {
+            return burstSession
+        }
+        burstSession?.finishTasksAndInvalidate()
+        let created = URLSession(configuration: config)
         burstSession = created
         burstProxyKey = proxyKey
         return created
