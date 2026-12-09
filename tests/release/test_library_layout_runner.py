@@ -75,6 +75,7 @@ class SimulatorImageChecks(unittest.TestCase):
     def test_runtime_query_timeout_restarts_services_and_retries(self):
         elapsed = [0]
         calls = [0]
+        restarted = []
 
         def query(args, **kwargs):
             if args[:4] == ['xcrun', 'simctl', 'runtime', 'list']:
@@ -82,6 +83,7 @@ class SimulatorImageChecks(unittest.TestCase):
                 if calls[0] == 1:
                     raise runner.subprocess.TimeoutExpired(args, kwargs['timeout'])
                 return SimpleNamespace(stdout=json.dumps({'ios': image()}))
+            restarted.append(args)
             return SimpleNamespace(stdout='')
 
         def advance(seconds):
@@ -94,6 +96,9 @@ class SimulatorImageChecks(unittest.TestCase):
                  patch.object(runner, 'runtime_mounts_ready', return_value=True):
                 runner.wait_for_runtime_mounts(Path(directory), timeout=60, stable_seconds=10)
         self.assertGreaterEqual(calls[0], 3)
+        self.assertEqual(restarted, [['killall', '-9', 'Simulator',
+                                     'com.apple.CoreSimulator.CoreSimulatorService',
+                                     'SimLaunchHost.arm64', 'launchd_sim']])
 
 
 if __name__ == '__main__':

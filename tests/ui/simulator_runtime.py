@@ -38,7 +38,7 @@ def wait_for_runtime_mounts(out, timeout=180, stable_seconds=30):
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             print(f'Simulator runtime query failed; restarting the user simulator services: {exc}',
                   flush=True)
-            subprocess.run(['killall', '-9', 'Simulator', 'CoreSimulatorService',
+            subprocess.run(['killall', '-9', 'Simulator', 'com.apple.CoreSimulator.CoreSimulatorService',
                             'SimLaunchHost.arm64', 'launchd_sim'],
                            capture_output=True, text=True, check=False, timeout=10)
             stable_since = None
