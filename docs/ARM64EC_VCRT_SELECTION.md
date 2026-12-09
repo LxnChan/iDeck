@@ -14,8 +14,15 @@ because the native C++ exception boundary requires Wine's implementations.
 That exclusion did not govern later loader searches or installer replacements.
 The reported startup ended during `MSVCP140.dll` initialization with an illegal
 instruction at the module header, after the redistributable returned success.
-The log establishes that failure and mixed runtime selection; it does not by
-itself prove every step of the exception/return-address corruption.
+The matching original IPA provides a more specific call site. The recorded
+return address is `MSVCP140+0x7ddd4`: the preceding instruction at `+0x7ddd0`
+branches to its `#memcpy` import stub at `+0x872c4`. That stub imports `memcpy`
+from `vcruntime140.dll`. Its emulation branch sets the exit-thunk address to
+the module base (zero exit-thunk RVA), matching the observed jump to the MZ
+header. The original Wine vcruntime forwards `memcpy`, `memmove`, and `memset`
+to native ARM64EC `ucrtbase`. Selecting the installed runtime breaks that
+native-call assumption. This observed failure is a memory-copy import boundary
+failure during C++ initialization; an actual C++ throw is not established.
 
 ## Shared correction
 
@@ -39,7 +46,9 @@ checks protected loads before/after installation, cached modules, explicit
 application paths, missing farms, allocation errors, unrelated DLL routing,
 and the non-ARM64EC branch. These are host resolver tests, not execution of
 ARM64EC DLLs or an iPad game test. Existing loader-attach and native-notification
-regressions also pass locally. The IPA workflow runs the complete release
+regressions also pass locally. Disassembly of the original IPA verifies the
+memory-copy call site and the original Wine forwarders above. The IPA workflow
+runs the complete release
 suite and rebuilds the Windows runtime because the overlay is a hashed input.
 
 Device follow-up must verify that both core DLLs load from `sysx64`, that the
