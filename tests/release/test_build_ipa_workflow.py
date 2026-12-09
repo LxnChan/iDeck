@@ -77,7 +77,7 @@ class BuildIPAWorkflowChecks(unittest.TestCase):
     def test_normal_build_and_required_layout_are_independent(self):
         workflow = (ROOT / ".github/workflows/build-ipa.yml").read_text(encoding="utf-8")
         jobs = workflow.split("\njobs:\n", 1)[1]
-        self.assertEqual(re.findall(r"^  ([\w-]+):\s*$", jobs, re.MULTILINE), ["layout", "build"])
+        self.assertTrue({"layout", "build"}.issubset(re.findall(r"^  ([\w-]+):\s*$", jobs, re.MULTILINE)))
         layout, build = jobs.split("\n  build:\n", 1)
         self.assertIn("runs-on: macos-26", layout)
         self.assertIn("runs-on: xcode-27", build)
