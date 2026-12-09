@@ -75,12 +75,16 @@ jobs:
           echo "Available Xcode installations:"
           ls -d /Applications/Xcode* || true
           SELECTED_XCODE=""
-          for candidate in $(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode_[0-9]*.app 2>/dev/null | sort -V -r); do
-            if [ -d "$candidate" ] && DEVELOPER_DIR="$candidate/Contents/Developer" xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
-              SELECTED_XCODE="$candidate"
-              break
-            fi
-          done
+          if [ -d /Applications/Xcode.app ] && [[ "$(DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun --sdk iphoneos --show-sdk-version)" == 27.* ]]; then
+            SELECTED_XCODE=/Applications/Xcode.app
+          else
+            for candidate in $(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode_[0-9]*.app 2>/dev/null | sort -V -r); do
+              if [ -d "$candidate" ] && DEVELOPER_DIR="$candidate/Contents/Developer" xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
+                SELECTED_XCODE="$candidate"
+                break
+              fi
+            done
+          fi
           if [ -n "$SELECTED_XCODE" ]; then
             echo "Selecting $SELECTED_XCODE..."
             sudo xcode-select -s "$SELECTED_XCODE"

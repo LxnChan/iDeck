@@ -234,7 +234,10 @@ except Exception:
 runtimes = sorted(
     [item for item in json.loads(output('xcrun', 'simctl', 'list', 'runtimes', '--json'))['runtimes']
      if item.get('isAvailable') and item['name'].startswith('iOS')],
-    key=lambda item: (tuple(int(part) for part in item['version'].split('.')),
+    # Exercise the general-release iPad runtime first; newer device-specific
+    # runtimes remain fallbacks alongside newer general-purpose runtimes.
+    key=lambda item: (item['version'] == '27.0',
+                      tuple(int(part) for part in item['version'].split('.')),
                       len(item.get('supportedDeviceTypes', []))),
     reverse=True,
 )
