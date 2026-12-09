@@ -57,6 +57,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  steam-refresh:
+    name: Check Steam Sign-in and Refresh Recovery
+    runs-on: ubuntu-latest
+    container: swift:6.2
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test driver
+        run: apt-get update && apt-get install -y --no-install-recommends python3
+      - name: Run Steam recovery regressions
+        run: python3 -B tests/host/check-steam-refresh.py --require-swift
+
   layout:
     name: Check iPad Navigation Layout
     # Xcode 27 hosted images have a shared CoreSimulator runtime mount defect
@@ -141,7 +153,6 @@ jobs:
           python3 -B tests/host/check-console-headless.py
           python3 -B tests/host/check-steam-crashhandler-settings.py
           python3 -B tests/host/check-steam-account-profile.py --require-swift
-          python3 -B tests/host/check-steam-refresh.py --require-swift
           python3 -B tests/host/check-app-menus.py --require-swift
           python3 -B tests/host/check-steam-offline-launch.py
           python3 -B tests/host/check-steam-cloud-launch.py --require-swift
