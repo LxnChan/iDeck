@@ -44,7 +44,7 @@ section = between(games, 'struct SteamGamesSection: View {', 'struct SteamSignIn
 body = between(section, '    var body: some View {', '    private func cell(')
 
 # ------------------------------------------------------------------ order of the page
-steam_at = page.index('SteamGamesSection(search: search, layout: layout, sort: sort, width: viewport.size.width,')
+steam_at = page.index('SteamGamesSection(search: search, layout: layout, sort: sort, width: viewportSize.width,')
 others_at = page.index('LibrarySectionHeader(title: "Other games"')
 require(page.index('Label("Desktop", systemImage: "desktopcomputer")') < steam_at < others_at,
         'page order: Desktop, then Steam, then Other games')
@@ -58,7 +58,7 @@ require('part: steamFirst ? .notInstalled : .all,' in page[others_at:]
         and 'if MadeiraDock.enabled {' in page[others_at:],
         'Not installed follows Other games; with nothing installed the whole Steam section does')
 single = page[others_at:]
-require('ContentUnavailableView("Make yourself at home"' in single and single.count('cells(entries, width: viewport.size.width)') == 2,
+require('ContentUnavailableView("Make yourself at home"' in single and single.count('cells(entries, width: viewportSize.width)') == 2,
         'without the Steam section: one grid of the games you added, or the empty-library message')
 require('.refreshable { await SteamGamesSection.refresh() }' in page, 'pull down on the library refreshes the Steam section')
 
@@ -71,7 +71,7 @@ require('Label("Add a game"' not in others and '{ EmptyView() }' in others and '
 require('"Copy a game\'s folder into Madeira › wine › drive_c with the Files app, then tap + and choose its .exe."' in others
         and '"No other games match your search."' in others, 'Other games: empty and no-match texts')
 require(others.index('if hideOthers && SteamGamesSection.collapsible {') < others.index('} else if entries.isEmpty {')
-        < others.index('cells(entries, width: viewport.size.width)'), 'Other games: collapsed, empty, then the games')
+        < others.index('cells(entries, width: viewportSize.width)'), 'Other games: collapsed, empty, then the games')
 require('@AppStorage("madeiraLibraryHideOthers") private var hideOthers = false' in view, 'Other games: remembered collapsed state')
 entries = between(view, 'private var entries: [LibraryEntry] {', 'var body: some View {')
 require('$0.desktop != true && $0.steamAppID == nil' in entries and 'localizedCaseInsensitiveContains(search)' in entries,

@@ -3195,170 +3195,8 @@ struct LibraryView: View {
         let effectsPaused = tab != 0 || selected != nil || browser || settingsSheet != nil || onboarding.presented || scenePhase != .active
         return GeometryReader { viewport in
         ScrollViewReader { reader in
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        Button { selected = model.entries.first(where: { $0.desktop == true }) ?? .desktopEntry } label: {
-                            if liquidMetal.on {
-                                // On the chrome's middle band (dark, or light in light mode), with a soft
-                                // halo of the other tone for the moments a highlight passes under it.
-                                let light = colorScheme == .light
-                                Label("Desktop", systemImage: "desktopcomputer")
-                                    .lineLimit(1)
-                                    .font(.subheadline.weight(.semibold)).foregroundStyle(light ? .black : .white)
-                                    .shadow(color: (light ? Color.white : .black).opacity(0.75), radius: 2.5)
-                                    .padding(.horizontal, 14).frame(minHeight: 44)
-                                    .background(LiquidMetalFill(paused: effectsPaused))
-                                    .contentShape(Capsule())
-                            } else {
-                                Label("Desktop", systemImage: "desktopcomputer")
-                                    .lineLimit(1)
-                                    .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
-                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-                            }
-                        }.buttonStyle(.plain)
-                            .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.4), value: liquidMetal.on)
-                            .id(LibraryEntry.desktopID)
-                            .overlay(RoundedRectangle(cornerRadius: 22).stroke(focused == LibraryEntry.desktopID && controller.connected ? Color.cyan : .clear, lineWidth: 3))
-
-                        if IDeckState.enabled {
-                            Button {
-                                ideck.bigPictureMode = false
-                                ideckAdvanced = false
-                            } label: {
-                                if liquidMetal.on {
-                                    let light = colorScheme == .light
-                                    Label("Steam Launcher", systemImage: "gamecontroller")
-                                        .lineLimit(1)
-                                        .font(.subheadline.weight(.semibold)).foregroundStyle(light ? .black : .white)
-                                        .shadow(color: (light ? Color.white : .black).opacity(0.75), radius: 2.5)
-                                        .padding(.horizontal, 14).frame(minHeight: 44)
-                                        .background(LiquidMetalFill(paused: effectsPaused))
-                                        .contentShape(Capsule())
-                                } else {
-                                    Label("Steam Launcher", systemImage: "gamecontroller")
-                                        .lineLimit(1)
-                                        .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
-                                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-                                }
-                            }.buttonStyle(.plain)
-                                .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.4), value: liquidMetal.on)
-                                .id(LibraryEntry.steamLauncherID)
-                                .overlay(RoundedRectangle(cornerRadius: 22).stroke(focused == LibraryEntry.steamLauncherID && controller.connected ? Color.cyan : .clear, lineWidth: 3))
-                                .contextMenu {
-                                    if let startSteam {
-                                        Button {
-                                            startSteam(false)
-                                        } label: {
-                                            Label("Launch Steam (Desktop Mode)", systemImage: "play.fill")
-                                        }
-                                    }
-                                    Button {
-                                        ideck.bigPictureMode = false
-                                        ideckAdvanced = false
-                                    } label: {
-                                        Label("Open Steam Launcher", systemImage: "checklist")
-                                    }
-                                }
-
-                            Button {
-                                ideck.bigPictureMode = true
-                                ideckAdvanced = false
-                            } label: {
-                                if liquidMetal.on {
-                                    let light = colorScheme == .light
-                                    Label("Steam Big Picture Mode", systemImage: "gamecontroller.fill")
-                                        .lineLimit(1)
-                                        .font(.subheadline.weight(.semibold)).foregroundStyle(light ? .black : .white)
-                                        .shadow(color: (light ? Color.white : .black).opacity(0.75), radius: 2.5)
-                                        .padding(.horizontal, 14).frame(minHeight: 44)
-                                        .background(LiquidMetalFill(paused: effectsPaused))
-                                        .contentShape(Capsule())
-                                } else {
-                                    Label("Steam Big Picture Mode", systemImage: "gamecontroller.fill")
-                                        .lineLimit(1)
-                                        .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
-                                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-                                }
-                            }.buttonStyle(.plain)
-                                .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.4), value: liquidMetal.on)
-                                .id(LibraryEntry.steamBigPictureID)
-                                .overlay(RoundedRectangle(cornerRadius: 22).stroke(focused == LibraryEntry.steamBigPictureID && controller.connected ? Color.cyan : .clear, lineWidth: 3))
-                                .contextMenu {
-                                    if let startSteam {
-                                        Button {
-                                            startSteam(true)
-                                        } label: {
-                                            Label("Launch Steam Big Picture", systemImage: "play.fill")
-                                        }
-                                    }
-                                    Button {
-                                        ideck.bigPictureMode = true
-                                        ideckAdvanced = false
-                                    } label: {
-                                        Label("Open Steam Launcher", systemImage: "checklist")
-                                    }
-                                }
-                        }
-                    }
-                }
-                // The library's sections, as in the fork: Steam (installed and downloading
-                // Steam games, then Not installed), then Other games, the games you added.
-                // Steam games start through Madeira Dock (SteamGames.swift); an installed one
-                // opens its Game details page like any library game. Without the Steam
-                // section the games you added are one grid.
-                // Installed Steam games first, then the games you added, then the
-                // account's Not installed games. With nothing installed (or
-                // downloading) the games you added are the top section and the
-                // whole Steam section, sign-in included, follows them.
-                // Any other Group by choice lists every game in one set of groups.
-                if group != "platform" {
-                    LibraryGroupedGames(grouping: group, search: search, layout: layout, sort: sort, width: viewport.size.width,
-                                        open: { selected = $0 }) { entry, list, dense in
-                        libraryItem(entry, list: list, dense: dense)
-                    }
-                } else {
-                let steamFirst = MadeiraDock.enabled && SteamGamesSection.hasInstalled
-                if steamFirst {
-                    SteamGamesSection(search: search, layout: layout, sort: sort, width: viewport.size.width,
-                                      part: .installed, focused: controller.connected ? focused : nil, open: { selected = $0 })
-                }
-                if SteamGamesSection.shown {
-                    VStack(alignment: .leading, spacing: 14) {
-                        // Games are added with the + in the navigation bar.
-                        LibrarySectionHeader(title: "Other games", count: entries.count,
-                                             collapsed: SteamGamesSection.collapsible ? $hideOthers : nil) { EmptyView() }
-                        if hideOthers && SteamGamesSection.collapsible {
-                            EmptyView()
-                        } else if entries.isEmpty {
-                            Text(search.isEmpty
-                                 ? "Copy a game's folder into Madeira › wine › drive_c with the Files app, then tap + and choose its .exe."
-                                 : "No other games match your search.")
-                                .foregroundStyle(.secondary)
-                        } else {
-                            cells(entries, width: viewport.size.width)
-                        }
-                    }
-                    if MadeiraDock.enabled {
-                        SteamGamesSection(search: search, layout: layout, sort: sort, width: viewport.size.width,
-                                          part: steamFirst ? .notInstalled : .all, focused: controller.connected ? focused : nil, open: { selected = $0 })
-                    }
-                } else if model.entries.filter({ $0.desktop != true && $0.steamAppID == nil }).isEmpty {
-                    ContentUnavailableView("Make yourself at home", systemImage: "gamecontroller", description: Text("Copy a game's folder into Madeira › wine › drive_c with the Files app, then tap + and choose its .exe."))
-                } else {
-                    cells(entries, width: viewport.size.width)
-                }
-                }
-            }
-            // Ambient light behind the grid cards, in the content's own space so it scrolls with them.
-            .backgroundPreferenceValue(AmbientGlowKey.self) {
-                AmbientGlowLayer(items: $0, viewportSize: viewport.size, paused: effectsPaused)
-            }
-            .padding(16).frame(maxWidth: 1100).frame(maxWidth: .infinity)
+        let scrollContent = ScrollView {
+            libraryContent(viewportSize: viewport.size, effectsPaused: effectsPaused)
         }
         .coordinateSpace(name: "library-scroll")
         .environment(\.libraryTransitionWidth, tab == 0 ? nil : (frozenLibraryWidth > 0 ? frozenLibraryWidth : nil))
@@ -3395,6 +3233,7 @@ struct LibraryView: View {
                 withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .easeOut(duration: 0.18)) { focused = ids[(index + delta + ids.count) % ids.count] }
             }
         }
+        let presentedContent = scrollContent
         .sheet(isPresented: Binding(
             get: { browser || model.showAddGame },
             set: {
@@ -3420,6 +3259,7 @@ struct LibraryView: View {
                 }
             })
         }
+        let observedContent = presentedContent
         .onChange(of: model.current) { _, current in if current != nil { selected = nil } }
         .onChange(of: model.error) { _, error in if error != nil { selected = nil } }
         .onChange(of: model.restartNotice) { _, notice in if notice != nil { selected = nil } }
@@ -3434,6 +3274,7 @@ struct LibraryView: View {
             selected = model.entries.first { $0.id == id }
         }
         .onChange(of: scenePhase) { _, phase in if phase == .active { model.refreshFlag() } }
+        return observedContent
         .onAppear {
             if focused == nil { focused = LibraryEntry.desktopID }
             GlassSkin.shared.start()   // liquid metal on the navigation bar's glass pills
@@ -3443,6 +3284,171 @@ struct LibraryView: View {
         }
         }
         }
+    }
+    private func libraryContent(viewportSize: CGSize, effectsPaused: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 24) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    Button { selected = model.entries.first(where: { $0.desktop == true }) ?? .desktopEntry } label: {
+                        if liquidMetal.on {
+                            // On the chrome's middle band (dark, or light in light mode), with a soft
+                            // halo of the other tone for the moments a highlight passes under it.
+                            let light = colorScheme == .light
+                            Label("Desktop", systemImage: "desktopcomputer")
+                                .lineLimit(1)
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(light ? .black : .white)
+                                .shadow(color: (light ? Color.white : .black).opacity(0.75), radius: 2.5)
+                                .padding(.horizontal, 14).frame(minHeight: 44)
+                                .background(LiquidMetalFill(paused: effectsPaused))
+                                .contentShape(Capsule())
+                        } else {
+                            Label("Desktop", systemImage: "desktopcomputer")
+                                .lineLimit(1)
+                                .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
+                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                        }
+                    }.buttonStyle(.plain)
+                        .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.4), value: liquidMetal.on)
+                        .id(LibraryEntry.desktopID)
+                        .overlay(RoundedRectangle(cornerRadius: 22).stroke(focused == LibraryEntry.desktopID && controller.connected ? Color.cyan : .clear, lineWidth: 3))
+
+                    if IDeckState.enabled {
+                        Button {
+                            ideck.bigPictureMode = false
+                            ideckAdvanced = false
+                        } label: {
+                            if liquidMetal.on {
+                                let light = colorScheme == .light
+                                Label("Steam Launcher", systemImage: "gamecontroller")
+                                    .lineLimit(1)
+                                    .font(.subheadline.weight(.semibold)).foregroundStyle(light ? .black : .white)
+                                    .shadow(color: (light ? Color.white : .black).opacity(0.75), radius: 2.5)
+                                    .padding(.horizontal, 14).frame(minHeight: 44)
+                                    .background(LiquidMetalFill(paused: effectsPaused))
+                                    .contentShape(Capsule())
+                            } else {
+                                Label("Steam Launcher", systemImage: "gamecontroller")
+                                    .lineLimit(1)
+                                    .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                            }
+                        }.buttonStyle(.plain)
+                            .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.4), value: liquidMetal.on)
+                            .id(LibraryEntry.steamLauncherID)
+                            .overlay(RoundedRectangle(cornerRadius: 22).stroke(focused == LibraryEntry.steamLauncherID && controller.connected ? Color.cyan : .clear, lineWidth: 3))
+                            .contextMenu {
+                                if let startSteam {
+                                    Button {
+                                        startSteam(false)
+                                    } label: {
+                                        Label("Launch Steam (Desktop Mode)", systemImage: "play.fill")
+                                    }
+                                }
+                                Button {
+                                    ideck.bigPictureMode = false
+                                    ideckAdvanced = false
+                                } label: {
+                                    Label("Open Steam Launcher", systemImage: "checklist")
+                                }
+                            }
+
+                        Button {
+                            ideck.bigPictureMode = true
+                            ideckAdvanced = false
+                        } label: {
+                            if liquidMetal.on {
+                                let light = colorScheme == .light
+                                Label("Steam Big Picture Mode", systemImage: "gamecontroller.fill")
+                                    .lineLimit(1)
+                                    .font(.subheadline.weight(.semibold)).foregroundStyle(light ? .black : .white)
+                                    .shadow(color: (light ? Color.white : .black).opacity(0.75), radius: 2.5)
+                                    .padding(.horizontal, 14).frame(minHeight: 44)
+                                    .background(LiquidMetalFill(paused: effectsPaused))
+                                    .contentShape(Capsule())
+                            } else {
+                                Label("Steam Big Picture Mode", systemImage: "gamecontroller.fill")
+                                    .lineLimit(1)
+                                    .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                            }
+                        }.buttonStyle(.plain)
+                            .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.4), value: liquidMetal.on)
+                            .id(LibraryEntry.steamBigPictureID)
+                            .overlay(RoundedRectangle(cornerRadius: 22).stroke(focused == LibraryEntry.steamBigPictureID && controller.connected ? Color.cyan : .clear, lineWidth: 3))
+                            .contextMenu {
+                                if let startSteam {
+                                    Button {
+                                        startSteam(true)
+                                    } label: {
+                                        Label("Launch Steam Big Picture", systemImage: "play.fill")
+                                    }
+                                }
+                                Button {
+                                    ideck.bigPictureMode = true
+                                    ideckAdvanced = false
+                                } label: {
+                                    Label("Open Steam Launcher", systemImage: "checklist")
+                                }
+                            }
+                    }
+                }
+            }
+            // The library's sections, as in the fork: Steam (installed and downloading
+            // Steam games, then Not installed), then Other games, the games you added.
+            // Steam games start through Madeira Dock (SteamGames.swift); an installed one
+            // opens its Game details page like any library game. Without the Steam
+            // section the games you added are one grid.
+            // Installed Steam games first, then the games you added, then the
+            // account's Not installed games. With nothing installed (or
+            // downloading) the games you added are the top section and the
+            // whole Steam section, sign-in included, follows them.
+            // Any other Group by choice lists every game in one set of groups.
+            if group != "platform" {
+                LibraryGroupedGames(grouping: group, search: search, layout: layout, sort: sort, width: viewportSize.width,
+                                    open: { selected = $0 }) { entry, list, dense in
+                    libraryItem(entry, list: list, dense: dense)
+                }
+            } else {
+            let steamFirst = MadeiraDock.enabled && SteamGamesSection.hasInstalled
+            if steamFirst {
+                SteamGamesSection(search: search, layout: layout, sort: sort, width: viewportSize.width,
+                                  part: .installed, focused: controller.connected ? focused : nil, open: { selected = $0 })
+            }
+            if SteamGamesSection.shown {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Games are added with the + in the navigation bar.
+                    LibrarySectionHeader(title: "Other games", count: entries.count,
+                                         collapsed: SteamGamesSection.collapsible ? $hideOthers : nil) { EmptyView() }
+                    if hideOthers && SteamGamesSection.collapsible {
+                        EmptyView()
+                    } else if entries.isEmpty {
+                        Text(search.isEmpty
+                             ? "Copy a game's folder into Madeira › wine › drive_c with the Files app, then tap + and choose its .exe."
+                             : "No other games match your search.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        cells(entries, width: viewportSize.width)
+                    }
+                }
+                if MadeiraDock.enabled {
+                    SteamGamesSection(search: search, layout: layout, sort: sort, width: viewportSize.width,
+                                      part: steamFirst ? .notInstalled : .all, focused: controller.connected ? focused : nil, open: { selected = $0 })
+                }
+            } else if model.entries.filter({ $0.desktop != true && $0.steamAppID == nil }).isEmpty {
+                ContentUnavailableView("Make yourself at home", systemImage: "gamecontroller", description: Text("Copy a game's folder into Madeira › wine › drive_c with the Files app, then tap + and choose its .exe."))
+            } else {
+                cells(entries, width: viewportSize.width)
+            }
+            }
+        }
+        // Ambient light behind the grid cards, in the content's own space so it scrolls with them.
+        .backgroundPreferenceValue(AmbientGlowKey.self) {
+            AmbientGlowLayer(items: $0, viewportSize: viewportSize, paused: effectsPaused)
+        }
+        .padding(16).frame(maxWidth: 1100).frame(maxWidth: .infinity)
     }
     private func cells(_ items: [LibraryEntry], width viewportWidth: CGFloat) -> some View {
         LibraryCells(items: items, layout: layout, width: viewportWidth) { entry, list, dense in
