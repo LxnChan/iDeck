@@ -124,10 +124,30 @@ to; removed at sign-out) and refreshed when it is older than six hours. Steam's
 own playtime record for the account comes from `Player.GetOwnedGames` over the
 same connection (`steam-playtime.json`).
 
+Interactive refreshes reconnect before reading licenses. A refresh requested
+while another refresh runs queues one more pass, so a purchase made during the
+first pass can appear without restarting. Storing a sign-in always refreshes
+the library, including a replacement token for the same account. Results and
+rejections from a previous sign-in cannot update the current account's cache.
+An incomplete PICS response fails the refresh and preserves the previous list.
+
+Concurrent library, playtime, and download callers await the same CM logon.
+Only the logon that owns a response handler may clear it; a completed logon's
+timeout cannot remove a later logon's handlers. Steam's `AccessDenied` (15)
+indicates server rejection, but does not by itself establish why the token was
+rejected or whether its expiration time passed. A revoked sign-in still needs
+interactive authentication.
+
 **The token.** The connection reads the sign-in from `SteamSignIn` and never
 stores a token of its own: there is no second Keychain item and no token in
 UserDefaults or a file. The connection is closed after 60 seconds of no use and
 opens again when needed.
+
+`tests/host/check-steam-refresh.py` exercises refresh coalescing, same-account
+reauthentication, account switching during a request, delayed logon timeouts,
+concurrent connection callers, partial PICS failures, and stale profile token
+writes using production Swift logic and scripted transports. It does not log
+in to a live Steam account or establish device behavior for every game.
 
 **A download.** Steam issues a depot key and a manifest request code only to an
 account that owns the depot, so ownership is Steam's decision, not Madeira's.

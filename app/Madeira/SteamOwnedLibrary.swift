@@ -195,6 +195,9 @@ final class SteamOwnedLibrary: ObservableObject {
     }
     private var ownedByID: [Int: SteamOwnedGame] = [:]
     @Published private(set) var refreshing = false
+    private var refreshRequested = false
+    private var signInGeneration = UUID()
+    private var resetConnectionForSignIn = false
     @Published private(set) var libraryUpdated: Date?
     /// Steam's playtime and last played, by App ID.
     @Published private(set) var playtime: [Int: SteamPlaytime] = [:]
@@ -413,11 +416,12 @@ final class SteamOwnedLibrary: ObservableObject {
     /// Sign-in was stored or removed (SteamSignIn.didChange).
     private func signInChanged() {
         let now = SteamSignIn.isSignedIn
-        let wasRejected = signInRejected
         let nextAccount = Self.accountKey(SteamSignIn.accountName)
         let sameAccount = now && nextAccount == cachedAccount
+        signInGeneration = UUID()
+        resetConnectionForSignIn = true
         signInRejected = false
-        guard now != signedIn || (now && wasRejected) || (now && !sameAccount) else { return }
+        error = nil
         signedIn = now
         if !now {
             for id in Array(downloads.keys) { pause(id) }
@@ -459,24 +463,40 @@ final class SteamOwnedLibrary: ObservableObject {
     /// about failures; the automatic one only logs transient ones, so an
     /// offline start does not raise an alert.
     func refreshLibrary(interactive: Bool = true) async {
-        guard Self.enabled, signedIn, !refreshing, !inSession else { return }
+        guard Self.enabled, signedIn, !inSession else { return }
+        if refreshing {
+            if interactive { refreshRequested = true }
+            return
+        }
         refreshing = true
         defer { refreshing = false }
-        do {
-            if interactive { await session.reconnectIfAuthenticated() }
-            let apps = try await fetcher.fetchOwnedApps()
-            let games = apps.filter(\.installableOnWindows).map(SteamOwnedGame.init)
-                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            signInRejected = false
-            owned = games
-            libraryUpdated = Date()
-            cachedAccount = Self.accountKey(SteamSignIn.accountName)
-            writeCache()
-            SteamLog.event("[steam-library] owned apps=\(apps.count) windows-installable=\(games.count)")
-            await refreshPlaytime()
-        } catch {
-            handleSessionError(error, context: "library", report: interactive)
-        }
+        var reconnect = interactive
+        repeat {
+            refreshRequested = false
+            let generation = signInGeneration
+            do {
+                if resetConnectionForSignIn {
+                    resetConnectionForSignIn = false
+                    await session.disconnectGracefully()
+                } else if reconnect { await session.reconnectIfAuthenticated() }
+                let apps = try await fetcher.fetchOwnedApps()
+                guard generation == signInGeneration, signedIn, !inSession else { continue }
+                let games = apps.filter(\.installableOnWindows).map(SteamOwnedGame.init)
+                    .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                let added = Set(games.map(\.id)).subtracting(owned.map(\.id)).count
+                signInRejected = false
+                owned = games
+                libraryUpdated = Date()
+                cachedAccount = Self.accountKey(SteamSignIn.accountName)
+                writeCache()
+                SteamLog.event("[steam-library] owned apps=\(apps.count) windows-installable=\(games.count) added=\(added)")
+                if !refreshRequested { await refreshPlaytime() }
+            } catch {
+                guard generation == signInGeneration else { continue }
+                handleSessionError(error, context: "library", report: reconnect)
+            }
+            reconnect = true
+        } while refreshRequested && Self.enabled && signedIn && !inSession && !Task.isCancelled
     }
 
     private func writeCache() {
@@ -536,14 +556,17 @@ final class SteamOwnedLibrary: ObservableObject {
 
     func refreshPlaytime() async {
         guard Self.enabled, signedIn, !inSession else { return }
+        let generation = signInGeneration
         do {
             let parsed = try SteamPlaytime.parse(try await requestOwnedGamesPlaytime())
+            guard generation == signInGeneration, signedIn, !inSession else { return }
             signInRejected = false
             playtime = parsed
             try? FileManager.default.createDirectory(at: Self.supportFolder, withIntermediateDirectories: true)
             try? JSONEncoder().encode(parsed).write(to: Self.playtimeURL, options: .atomic)
             SteamLog.event("[steam-playtime] apps=\(parsed.count)")
         } catch {
+            guard generation == signInGeneration else { return }
             if case SteamError.logonDenied(let code) = error, SteamError.signInExpiredCodes.contains(code) {
                 handleSessionError(error, context: "playtime", report: false)
                 return

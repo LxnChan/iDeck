@@ -56,6 +56,10 @@ Valve's client accepts for its own sign-in.
   accessibility `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (this device,
   while unlocked; not synchronised, not in backups that leave the device).
 - It holds the account name, the refresh token and the access token.
+- Writes update the existing item in place. A failed update preserves the
+  previous credentials. Profile renewal compares and updates under the same
+  lock as interactive sign-in, so a delayed response cannot restore an old
+  token after reauthentication or sign-out.
 - **Sign out** deletes the item.
 - Log lines are `[steam-signin] signed in method=qr|password`,
   `[steam-signin] sign-in failed method=… reason=<short code>` and

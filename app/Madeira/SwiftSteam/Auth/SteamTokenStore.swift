@@ -11,6 +11,8 @@ import Security
 /// Securely stores Steam authentication tokens in the Keychain
 class SteamTokenStore {
     private let serviceName = "madeira.steam.tokens"
+    /// Profile renewal and interactive sign-in can write from different actors.
+    private static let lock = NSLock()
 
     struct StoredTokens: Codable {
         var accountName: String
@@ -24,6 +26,21 @@ class SteamTokenStore {
 
     /// Save tokens to Keychain
     func saveTokens(accountName: String, refreshToken: String, accessToken: String, steamID: UInt64) {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        saveLocked(accountName: accountName, refreshToken: refreshToken, accessToken: accessToken, steamID: steamID)
+    }
+
+    /// A delayed renewal must never replace a newer interactive sign-in.
+    func updateTokens(expectedRefreshToken: String, accessToken: String, refreshToken: String?, steamID: UInt64) {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        guard let current = loadLocked(), current.refreshToken == expectedRefreshToken else { return }
+        saveLocked(accountName: current.accountName, refreshToken: refreshToken ?? current.refreshToken,
+                   accessToken: accessToken, steamID: steamID)
+    }
+
+    private func saveLocked(accountName: String, refreshToken: String, accessToken: String, steamID: UInt64) {
         let tokens = StoredTokens(
             accountName: accountName,
             refreshToken: refreshToken,
@@ -37,19 +54,19 @@ class SteamTokenStore {
             return
         }
 
-        // Delete existing entry first
-        deleteKeychainItem()
-
-        // Add new entry
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: "steam_tokens",
+            kSecAttrAccount as String: "steam_tokens"
+        ]
+        let attributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         ]
-
-        let status = SecItemAdd(query as CFDictionary, nil)
+        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
+        }
         if status == errSecSuccess {
             SteamLog.trace("Tokens saved to Keychain")
         } else {
@@ -59,6 +76,12 @@ class SteamTokenStore {
 
     /// Load tokens from Keychain
     func loadTokens() -> StoredTokens? {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        return loadLocked()
+    }
+
+    private func loadLocked() -> StoredTokens? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
@@ -81,6 +104,8 @@ class SteamTokenStore {
 
     /// Clear all stored tokens (sign out)
     func clearTokens() {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
         deleteKeychainItem()
         SteamLog.trace("Tokens cleared from Keychain")
     }

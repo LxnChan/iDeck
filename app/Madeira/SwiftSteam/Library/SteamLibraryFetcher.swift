@@ -22,6 +22,8 @@ class SteamLibraryFetcher {
     /// Fetches the account's package IDs from the license list, resolves them
     /// to app IDs and returns the playable apps' metadata.
     func fetchOwnedApps() async throws -> [SteamAppInfo] {
+        // Package ownership can change after a purchase or an account switch.
+        ownedDepotCache = nil
         try await session.ensureConnected()
 
         // Step 1: the license list (owned packages).

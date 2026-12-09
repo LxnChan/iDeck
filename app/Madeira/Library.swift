@@ -2508,14 +2508,9 @@ struct LibraryGroupedGames<LocalCell: View>: View {
                         UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 112, height: 112))?.pngData()
                     }.value
                 }, onTokenRenewed: { newAccess, rotatedRefresh in
-                    let store = SteamTokenStore()
-                    guard let currentTokens = store.loadTokens(),
-                          currentTokens.accountName.trimmingCharacters(in: .whitespacesAndNewlines) == account,
-                          currentTokens.refreshToken == credentials.refresh else { return }
-                    store.saveTokens(accountName: currentTokens.accountName,
-                                     refreshToken: rotatedRefresh ?? currentTokens.refreshToken,
-                                     accessToken: newAccess,
-                                     steamID: credentials.id)
+                    SteamTokenStore().updateTokens(expectedRefreshToken: credentials.refresh,
+                                                   accessToken: newAccess, refreshToken: rotatedRefresh,
+                                                   steamID: credentials.id)
                 })
             guard generation == current, !Task.isCancelled else { return }
             profile = snapshot.profile; avatar = UIImage(data: snapshot.image)
