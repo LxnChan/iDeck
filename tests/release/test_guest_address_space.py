@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 SHIM = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -115,6 +116,7 @@ static void *anon_mmap_tryfixed(void *base, size_t size, int prot, int flags)
     if(mach_vm_map(1,&addr,size,0,VM_FLAGS_FIXED,0,0,0,0,0,0)) return MAP_FAILED;
     return (void *)(uintptr_t)addr;
 }
+#define anon_mmap_fixed anon_mmap_tryfixed
 static int mmap_add_fex_reserved_area(void *base, size_t size)
 { (void)base; (void)size; if(reject_registration) { reject_registration=0; return 0; } return 1; }
 #define STEAM64_FEX_BASE 0x7c00000000ULL
@@ -152,12 +154,21 @@ int main(int argc, char **argv)
     regions[region_count++] = (struct region){0x7000000000ULL,0x4b1ac000ULL};
     if(mode==11) regions[region_count++] = (struct region){0x7300000000ULL,0x10000};
     if(mode==12) reject_registration=1;
-    if(!ios_compact_guest_layout())
-    {
-        assert(anon_mmap_tryfixed((void *)IOS_CAGE_BASE,IOS_CAGE_REAL_SIZE,0,0)!=MAP_FAILED);
-        ios_cage_holdback_live=1;
-    }
+    /* Build 357 reserved the arena only after this top-down thread state.
+     * Reproduce that ordering separately, then exercise the production boot
+     * helper before allocating the same initial TEB/PEB region. */
+    if(mode!=13) ios_reserve_initial_address_space();
+    mach_vm_address_t thread_state=0x73ffdf0000ULL;
+    while(occupied(thread_state,0x200000)) thread_state-=0x10000;
+    assert(!mach_vm_map(1,&thread_state,0x200000,0xffff,VM_FLAGS_FIXED,0,0,0,0,0,0));
+    unsigned int before=region_count;
     ios_reserve_fex_arena();
+    if(mode!=13) {
+        unsigned int after=region_count;
+        ios_reserve_fex_arena();
+        assert(region_count==after);
+        if(mode==0) assert(before==after);
+    }
     assert(strtoull(published_base,NULL,16)==ios_fex_arena_base_unix);
     assert(strtoull(published_size,NULL,16)==ios_fex_arena_end_unix-ios_fex_arena_base_unix);
     if(mode==0)
@@ -190,7 +201,10 @@ class GuestArenaTests(unittest.TestCase):
             self.skipTest('A host C compiler is required')
         source = (ROOT / 'build/ntdll-unix/virtual_ios.c').read_text(encoding='utf-8')
         code = SHIM + production_function(source, 'static int ios_compact_guest_layout(')
-        code += production_function(source, 'void ios_reserve_fex_arena(') + MAIN
+        code += production_function(source, 'void ios_reserve_fex_arena(void)\n{')
+        code += production_function(source, 'static void ios_reserve_initial_address_space(') + MAIN
+        init = production_function(source, 'void virtual_init(')
+        self.assertLess(init.index('ios_reserve_initial_address_space();'), init.index('ios_wow_session_start();'))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             (path / 'arena.c').write_text(code, encoding='utf-8')
@@ -198,7 +212,7 @@ class GuestArenaTests(unittest.TestCase):
             built = subprocess.run([cc, '-std=c11', '-O0', str(path / 'arena.c'), '-o', str(exe)],
                                    capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
-            for mode in range(13):
+            for mode in range(14):
                 with self.subTest(mode=mode):
                     subprocess.run([str(exe), str(mode)], check=True, capture_output=True, text=True, timeout=10)
 

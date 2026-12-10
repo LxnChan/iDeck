@@ -5,6 +5,7 @@ Recovery checkpoints, annotated and pushed without GitHub Releases:
 - `checkpoint/startup-settings-20261210-104300` at `985b46a`.
 - `checkpoint/guest-arena-20261210-105447` at `0cf21ef`.
 - `checkpoint/guest-paths-20261210-111200` at `2571550`.
+- `checkpoint/arena-order-20261210-132000` at `c2b361c`.
 
 Preexisting native console work is backed up separately under
 `F:\iDeck-checkpoints\startup-settings-20261210-104300` and excluded from these
@@ -51,6 +52,14 @@ the existing emulator channel; no FEX sources are changed. The fixed Mach map
 does not overwrite existing mappings. If reservation or registration fails,
 restore the cage where available and try the original arena ladder.
 
+Build 357's device log exposed an initialization-order defect in the first
+implementation: the compact arena was attempted after Wine placed its initial
+TEB/PEB at the top of that same band. The no-overwrite reservation correctly
+failed with `KERN_NO_SPACE`, and the fallback reproduced the original 48 GiB
+failure. Reserve and register the compact arena during `virtual_init`, at the
+existing cage-holdback stage, before initial thread state is allocated. Later
+dispatcher setup reuses the once-only planner without reserving a second arena.
+
 Explicit arena caps, disabled/probe arena modes, constrained address maps, and
 CEF-owned layouts retain their existing policy. `env.MADEIRA_GUEST_RESERVE_MB =
 0` disables the automatic layout; `49152` permits other launchers to declare
@@ -67,6 +76,9 @@ requirements, constrained devices, and CEF exclusions. Swift tests exercise
 the production PE classifier, corrupt inputs, bootstrap lookup, and environment
 cleanup on macOS CI. Directory traversal uses enumerator depth and resolves
 symlink roots, including macOS's temporary-directory aliases.
+The native regression also reproduces build 357's late TEB/PEB collision and
+checks that the production boot helper prevents it while preserving the full
+guest tail and making repeated planner calls harmless.
 
 An iPad run is still required to establish that the game proceeds to a window,
 to check its graphics path, and to measure emulator capacity during play. The

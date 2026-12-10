@@ -23579,6 +23579,28 @@ static int ios_compact_guest_layout(void)
            !madeira_cfg_int( "arena-mb", 0 );
 }
 
+extern void ios_reserve_fex_arena( void );
+
+static void ios_reserve_initial_address_space(void)
+{
+    /* Protect the compact arena before the first top-down TEB/PEB allocation.
+     * The later dispatcher setup calls the same once-only planner again. */
+    if (ios_compact_guest_layout())
+    {
+        dprintf(2, "[guest-address-space] reserving compact native arena before initial thread state\n");
+        ios_reserve_fex_arena();
+    }
+    else if (ios_cef64_owned_layout())
+        dprintf(2, "[cef64-owned] full8GiB cage held by checked native owner; legacy partial cage skipped\n");
+    else if (anon_mmap_fixed( (void *)(uintptr_t)IOS_CAGE_BASE, IOS_CAGE_REAL_SIZE, PROT_NONE, 0 ) != MAP_FAILED)
+    {
+        ios_cage_holdback_live = 1;
+        dprintf( 2, "[cage] holdback reserved 0x%llx+0x%llx rev=ml433\n",
+                 (unsigned long long)IOS_CAGE_BASE, (unsigned long long)IOS_CAGE_REAL_SIZE );
+    }
+    else dprintf( 2, "[cage] holdback reserve FAILED (errno %d) rev=ml433\n", errno );
+}
+
 void virtual_init(void)
 {
     const struct preload_info **preload_info = dlsym( RTLD_DEFAULT, "wine_main_preload_info" );
@@ -23663,17 +23685,7 @@ void virtual_init(void)
 
     /* ml433 (#72): hold back the only 8GB-aligned stretch in the guest band
      * before top-down placement can put furniture in it — see IOS_CAGE_BASE. */
-    if (ios_compact_guest_layout())
-        dprintf(2, "[guest-address-space] leaving the unused CEF cage for the compact native arena\n");
-    else if (ios_cef64_owned_layout())
-        dprintf(2, "[cef64-owned] full8GiB cage held by checked native owner; legacy partial cage skipped\n");
-    else if (anon_mmap_fixed( (void *)(uintptr_t)IOS_CAGE_BASE, IOS_CAGE_REAL_SIZE, PROT_NONE, 0 ) != MAP_FAILED)
-    {
-        ios_cage_holdback_live = 1;
-        dprintf( 2, "[cage] holdback reserved 0x%llx+0x%llx rev=ml433\n",
-                 (unsigned long long)IOS_CAGE_BASE, (unsigned long long)IOS_CAGE_REAL_SIZE );
-    }
-    else dprintf( 2, "[cage] holdback reserve FAILED (errno %d) rev=ml433\n", errno );
+    ios_reserve_initial_address_space();
 
     /* Guest windows are reserved lazily; this reserves nothing unless a
      * 32-bit main image was published or MADEIRA_WOW_PLACEHOLDERS=1 (see
