@@ -23581,6 +23581,36 @@ static int ios_compact_guest_layout(void)
 
 extern void ios_reserve_fex_arena( void );
 
+static ULONG_PTR ios_guest_tail_base;
+static SIZE_T ios_guest_tail_size;
+
+static void ios_reserve_guest_tail(void)
+{
+    const ULONG_PTR base = 0x7400000000ULL;
+    const SIZE_T size = 0xc00000000ULL;
+    mach_vm_address_t addr = base;
+    kern_return_t kr;
+
+    /* Moving the arena is insufficient: a later small top-band spill can
+     * split the only 48 GiB hole. Hold real, uncommitted backing until the
+     * matching reserve adopts it under virtual_mutex. Never release/remap
+     * during adoption, so another host thread cannot steal part of the hole. */
+    if (ios_guest_tail_size || ios_fex_arena_base_unix != 0x7200000000ULL ||
+        ios_fex_arena_end_unix != base) return;
+    kr = mach_vm_map( mach_task_self(), &addr, size, 0xffff, VM_FLAGS_FIXED,
+                      MEMORY_OBJECT_NULL, 0, 0, PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY );
+    if (kr != KERN_SUCCESS)
+    {
+        dprintf(2, "[guest-address-space] full guest tail hold FAILED at %p+0x%llx kr=%d; existing mappings retained\n",
+                (void *)base, (unsigned long long)size, (int)kr);
+        return;
+    }
+    ios_guest_tail_base = base;
+    ios_guest_tail_size = size;
+    dprintf(2, "[guest-address-space] HELD full guest tail %p+0x%llx for matching reserve; smaller allocations remain outside\n",
+            (void *)base, (unsigned long long)size);
+}
+
 static void ios_reserve_initial_address_space(void)
 {
     /* Protect the compact arena before the first top-down TEB/PEB allocation.
@@ -23589,6 +23619,7 @@ static void ios_reserve_initial_address_space(void)
     {
         dprintf(2, "[guest-address-space] reserving compact native arena before initial thread state\n");
         ios_reserve_fex_arena();
+        ios_reserve_guest_tail();
     }
     else if (ios_cef64_owned_layout())
         dprintf(2, "[cef64-owned] full8GiB cage held by checked native owner; legacy partial cage skipped\n");
@@ -26527,6 +26558,37 @@ static int ios_cef64_adopt_view(struct file_view **out, void **base, SIZE_T size
     return 1;
 }
 
+/* Called only under virtual_mutex, after the ordinary parameter/protection
+ * checks. Both allocation APIs use this path. The hold remains native and
+ * unavailable to smaller requests until one exact, compatible reserve adopts
+ * its backing as an ordinary Wine view; subsequent commit/free use that view. */
+static int ios_guest_tail_adopt_view( struct file_view **view, void **base, SIZE_T size,
+                                      ULONG type, ULONG protect, unsigned int vprot,
+                                      ULONG_PTR low, ULONG_PTR high, ULONG_PTR align,
+                                      ULONG attributes, NTSTATUS *status )
+{
+    void *held = (void *)ios_guest_tail_base;
+
+    if (!ios_guest_tail_size || size != ios_guest_tail_size ||
+        (type & ~MEM_TOP_DOWN) != MEM_RESERVE || protect != PAGE_NOACCESS || attributes ||
+        (*base && *base != held) || (low && ios_guest_tail_base < low) ||
+        (high && is_beyond_limit( held, size, (void *)high )) ||
+        is_beyond_limit( held, size, address_space_limit ) ||
+        is_beyond_limit( held, size, host_addr_space_limit ) ||
+        (ios_guest_tail_base & (align ? align - 1 : granularity_mask)) ||
+        find_view_range( held, size )) return 0;
+
+    *status = create_view( view, held, size, vprot );
+    if (!*status)
+    {
+        *base = held;
+        ios_guest_tail_size = 0;
+    }
+    dprintf(2, "[guest-address-space] ADOPT full guest tail %p+0x%llx status=0x%x; native backing retained\n",
+            held, (unsigned long long)size, (unsigned int)*status);
+    return 1;
+}
+
 static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG type, ULONG protect,
                                          ULONG_PTR limit_low, ULONG_PTR limit_high,
                                          ULONG_PTR align, ULONG attributes )
@@ -26606,6 +26668,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
             else if (ios_cef64_adopt_view(&view, &base, size, type, protect, vprot,
                                           limit_low, limit_high, align, attributes, &status)) {}
+            else if (ios_guest_tail_adopt_view(&view, &base, size, type, protect, vprot,
+                                               limit_low, limit_high, align, attributes, &status)) {}
             else status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
                                     align ? align - 1 : granularity_mask );
 
@@ -29289,7 +29353,16 @@ void ios_reserve_fex_arena(void)
                      plan[i].what, (int)kr );
             continue;
         }
-        if (ios_layerkit_hi && addr + size > ios_layerkit_lo && addr < ios_layerkit_hi)
+        /* The compact candidate is a fixed layout contract, not a placement
+         * hint. Relocating it above an advisory tag-51 span fragments the
+         * required guest tail (build 361). On the 512 GiB map, that measured
+         * span is 32 GiB; the 8 GiB arena leaves room for native allocations.
+         * Other plans retain the existing CoreAnimation avoidance policy. */
+        if (compact && i == 0)
+            dprintf(2, "[guest-address-space] keeping fixed compact arena %p+0x%llx; advisory CoreAnimation span %p..%p\n",
+                    (void *)(ULONG_PTR)addr, (unsigned long long)size,
+                    (void *)(ULONG_PTR)ios_layerkit_lo, (void *)(ULONG_PTR)ios_layerkit_hi);
+        else if (ios_layerkit_hi && addr + size > ios_layerkit_lo && addr < ios_layerkit_hi)
         {
             /* ml900/ml901: the kernel put the arena inside CoreAnimation's tag-51
              * range (ants39: 8 of its 9.7 GB). Give it back and walk FIXED

@@ -52,6 +52,8 @@ static ULONG_PTR ios_cage_base = 0x7200000000ULL;
 #define IOS_CAGE_REAL_SIZE 0x1ffff0000ULL
 static int ios_cage_holdback_live, ios_sc_layout_mode, ios_sc_brp_layout;
 static ULONG_PTR ios_fex_arena_base_unix, ios_fex_arena_end_unix;
+static ULONG_PTR ios_guest_tail_base;
+static SIZE_T ios_guest_tail_size;
 static uint64_t ios_layerkit_lo, ios_layerkit_hi;
 static int cef_owned, steam_layout, reject_registration;
 static long long arena_cap;
@@ -157,6 +159,13 @@ int main(int argc, char **argv)
     /* Build 357 reserved the arena only after this top-down thread state.
      * Reproduce that ordering separately, then exercise the production boot
      * helper before allocating the same initial TEB/PEB region. */
+    /* Build 361 measured a 32 GiB tag-51 span that includes the compact
+     * candidate. Its advisory relocation moved the arena into the guest tail. */
+    if(mode==14) {
+        ios_layerkit_lo=0x7047248000ULL;
+        ios_layerkit_hi=0x7847248000ULL;
+    }
+    if(mode==15) regions[region_count++] = (struct region){0x7c00000000ULL,0x10000};
     if(mode!=13) ios_reserve_initial_address_space();
     mach_vm_address_t thread_state=0x73ffdf0000ULL;
     while(occupied(thread_state,0x200000)) thread_state-=0x10000;
@@ -171,12 +180,21 @@ int main(int argc, char **argv)
     }
     assert(strtoull(published_base,NULL,16)==ios_fex_arena_base_unix);
     assert(strtoull(published_size,NULL,16)==ios_fex_arena_end_unix-ios_fex_arena_base_unix);
-    if(mode==0)
+    if(mode==0 || mode==14 || mode==15)
     {
         assert(ios_fex_arena_base_unix==0x7200000000ULL);
         assert(ios_fex_arena_end_unix==0x7400000000ULL);
-        assert(!mach_vm_map(1,&guest,0xc00000000ULL,0xffff,VM_FLAGS_FIXED,0,0,0,0,0,0));
-        assert(guest==0x7400000000ULL);
+        if(mode==15) {
+            assert(!ios_guest_tail_size);
+            assert(occupied(0x7c00000000ULL,0x10000));
+        } else {
+            assert(ios_guest_tail_base==0x7400000000ULL);
+            assert(ios_guest_tail_size==0xc00000000ULL);
+            /* The 32 MiB spill in build 361 must not fragment this hold. */
+            mach_vm_address_t spill=0x7c00000000ULL;
+            assert(mach_vm_map(1,&spill,0x2000000,0xffff,VM_FLAGS_FIXED,0,0,0,0,0,0));
+            assert(occupied(guest,0xc00000000ULL));
+        }
     }
     else
     {
@@ -195,16 +213,10 @@ int main(int argc, char **argv)
 
 
 class GuestArenaTests(unittest.TestCase):
-    def test_production_arena_preserves_guest_tail_and_legacy_fallbacks(self):
+    def compile_run(self, code, modes):
         cc = os.environ.get('IDECK_TEST_CC') or shutil.which('cc') or shutil.which('clang')
         if not cc:
             self.skipTest('A host C compiler is required')
-        source = (ROOT / 'build/ntdll-unix/virtual_ios.c').read_text(encoding='utf-8')
-        code = SHIM + production_function(source, 'static int ios_compact_guest_layout(')
-        code += production_function(source, 'void ios_reserve_fex_arena(void)\n{')
-        code += production_function(source, 'static void ios_reserve_initial_address_space(') + MAIN
-        init = production_function(source, 'void virtual_init(')
-        self.assertLess(init.index('ios_reserve_initial_address_space();'), init.index('ios_wow_session_start();'))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             (path / 'arena.c').write_text(code, encoding='utf-8')
@@ -212,9 +224,99 @@ class GuestArenaTests(unittest.TestCase):
             built = subprocess.run([cc, '-std=c11', '-O0', str(path / 'arena.c'), '-o', str(exe)],
                                    capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
-            for mode in range(14):
+            for mode in modes:
                 with self.subTest(mode=mode):
-                    subprocess.run([str(exe), str(mode)], check=True, capture_output=True, text=True, timeout=10)
+                    result = subprocess.run([str(exe), str(mode)], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_production_arena_preserves_guest_tail_and_legacy_fallbacks(self):
+        source = (ROOT / 'build/ntdll-unix/virtual_ios.c').read_text(encoding='utf-8')
+        code = SHIM + production_function(source, 'static int ios_compact_guest_layout(')
+        code += production_function(source, 'void ios_reserve_fex_arena(void)\n{')
+        code += production_function(source, 'static void ios_reserve_guest_tail(')
+        code += production_function(source, 'static void ios_reserve_initial_address_space(') + MAIN
+        init = production_function(source, 'void virtual_init(')
+        self.assertLess(init.index('ios_reserve_initial_address_space();'), init.index('ios_wow_session_start();'))
+        self.compile_run(code, range(16))
+
+    def test_guest_tail_adoption_preserves_backing_and_allocation_constraints(self):
+        source = (ROOT / 'build/ntdll-unix/virtual_ios.c').read_text(encoding='utf-8')
+        code = SHIM + r'''
+typedef unsigned int ULONG;
+typedef int BOOL;
+struct file_view { void *base; SIZE_T size; unsigned int protect; };
+static struct file_view adopted;
+static int view_exists, reject_view, create_calls;
+static ULONG_PTR granularity_mask=0xffff;
+static void *address_space_limit=(void *)0x8000000000ULL;
+#define MEM_TOP_DOWN 0x100000
+#define MEM_COMMIT 0x1000
+static struct file_view *find_view_range(void *base, SIZE_T size)
+{ (void)base; (void)size; return view_exists ? &adopted : NULL; }
+static NTSTATUS create_view(struct file_view **view,void *base,SIZE_T size,unsigned int vprot)
+{
+    create_calls++;
+    if(reject_view) return 0xc0000017u;
+    adopted=(struct file_view){base,size,vprot}; *view=&adopted; view_exists=1; return 0;
+}
+'''
+        code += production_function(source, 'static inline BOOL is_beyond_limit(')
+        code += production_function(source, 'static int ios_guest_tail_adopt_view(')
+        code += r'''
+int main(int argc,char **argv)
+{
+    int mode=argc>1?atoi(argv[1]):0;
+    void *base=NULL;
+    struct file_view *view=NULL;
+    NTSTATUS status=0xdeadbeef;
+    SIZE_T size=0xc00000000ULL;
+    ULONG type=MEM_RESERVE|MEM_TOP_DOWN, protect=PAGE_NOACCESS, attributes=0;
+    ULONG_PTR low=0,high=0,align=0;
+    ios_guest_tail_base=0x7400000000ULL;
+    ios_guest_tail_size=size;
+    if(mode==1) size=0x2000000; /* Build 361's early spill must not consume it. */
+    if(mode==2) size+=0x10000;
+    if(mode==3) base=(void *)0x7500000000ULL;
+    if(mode==4) low=0x7400010000ULL;
+    if(mode==5) high=0x7fffff0000ULL;
+    if(mode==6) align=0x800000000ULL;
+    if(mode==7) type|=MEM_COMMIT;
+    if(mode==8) type|=MEM_RESERVE_PLACEHOLDER;
+    if(mode==9) protect=4;
+    if(mode==10) attributes=1;
+    if(mode==11) view_exists=1;
+    if(mode==12) reject_view=1;
+    if(mode==13) { base=(void *)ios_guest_tail_base; low=ios_guest_tail_base; high=0x8000000000ULL; align=0x10000; }
+    if(mode==14) type=MEM_RESERVE;
+    if(mode==15) host_addr_space_limit=(void *)0x7fffffffffULL;
+    if(mode==16) address_space_limit=(void *)0x7fffffffffULL;
+    int handled=ios_guest_tail_adopt_view(&view,&base,size,type,protect,0,low,high,align,attributes,&status);
+    if(mode==0 || mode==13 || mode==14) {
+        assert(handled && !status && !ios_guest_tail_size && create_calls==1);
+        assert(view==&adopted && base==(void *)0x7400000000ULL);
+        assert(view->size==0xc00000000ULL && view->protect==0);
+        assert(!ios_guest_tail_adopt_view(&view,&base,size,type,protect,0,low,high,align,attributes,&status));
+        assert(create_calls==1);
+    } else if(mode==12) {
+        assert(handled && status==0xc0000017u && ios_guest_tail_size==size);
+        reject_view=0;
+        assert(ios_guest_tail_adopt_view(&view,&base,size,type,protect,0,low,high,align,attributes,&status));
+        assert(!status && !ios_guest_tail_size && create_calls==2);
+    } else {
+        assert(!handled && status==0xdeadbeef && !create_calls);
+        assert(ios_guest_tail_size==0xc00000000ULL);
+    }
+    return 0;
+}
+'''
+        allocator = production_function(source, 'static NTSTATUS allocate_virtual_memory(')
+        self.assertLess(allocator.index('server_enter_uninterrupted_section('),
+                        allocator.index('ios_guest_tail_adopt_view('))
+        self.assertLess(allocator.index('ios_guest_tail_adopt_view('),
+                        allocator.index('server_leave_uninterrupted_section('))
+        for entry in ('NTSTATUS WINAPI NtAllocateVirtualMemory(', 'NTSTATUS WINAPI NtAllocateVirtualMemoryEx('):
+            self.assertIn('allocate_virtual_memory(', production_function(source, entry))
+        self.compile_run(code, range(17))
 
     def test_production_classifier_and_bootstrap_lookup(self):
         swift = shutil.which('swiftc')
