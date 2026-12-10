@@ -85,6 +85,16 @@ private struct NativeMeasure: UIViewRepresentable {
             if let marker = view as? MeasuredView, frame.intersects(window.bounds),
                frame.width > 0, frame.height > 0 {
                 visibleFrames[marker.measurementID] = frame
+                if marker.measurementID == "settings-row-content" {
+                    var ancestor = view.superview
+                    while let parent = ancestor {
+                        if parent is UICollectionViewCell || parent is UITableViewCell {
+                            visibleFrames["settings-section"] = parent.convert(parent.bounds, to: window)
+                            break
+                        }
+                        ancestor = parent.superview
+                    }
+                }
             }
             if let bar = view as? UINavigationBar, !bar.isHidden { bars.append(rect(frame)) }
             if let button = view as? UIButton {
@@ -110,11 +120,37 @@ private struct NativeMeasure: UIViewRepresentable {
         let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         guard rendered, let png = screenshot.pngData(),
               (try? png.write(to: directory.appendingPathComponent("layout.png"), options: .atomic)) != nil else { return }
+        // Sample the native card rather than supplying a test-only row background.
+        func pixel(_ point: CGPoint) -> [Int] {
+            guard let source = screenshot.cgImage,
+                  let sample = source.cropping(to: CGRect(x: floor(point.x * format.scale),
+                      y: floor(point.y * format.scale), width: 1, height: 1)) else { return [] }
+            var rgba = [UInt8](repeating: 0, count: 4)
+            rgba.withUnsafeMutableBytes { bytes in
+                if let context = CGContext(data: bytes.baseAddress, width: 1, height: 1,
+                    bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                    context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                }
+            }
+            return rgba.prefix(3).map(Int.init)
+        }
+        var sectionColors: [String: [Int]] = [:]
+        if let section = visibleFrames["settings-section"] {
+            for (edge, x, outsideX, insideX) in [
+                ("Leading", section.minX + 1, section.minX - 3, section.minX + 16),
+                ("Trailing", section.maxX - 1, section.maxX + 3, section.maxX - 16)
+            ] {
+                sectionColors["top" + edge] = pixel(CGPoint(x: x, y: section.minY + 1))
+                sectionColors["outside" + edge] = pixel(CGPoint(x: outsideX, y: section.minY + 16))
+                sectionColors["inside" + edge] = pixel(CGPoint(x: insideX, y: section.minY + 16))
+            }
+        }
         let report: [String: Any] = ["window": rect(window.bounds), "safeTop": window.safeAreaInsets.top,
             "fixedScreen": rect(fixedBounds), "topFixed": ["x": topFixed.x, "y": topFixed.y],
             "frames": measuredFrames.mapValues(rect), "visibleFrames": visibleFrames.mapValues(rect),
             "captureScale": format.scale, "captureMethod": "UIWindow.drawHierarchy",
-            "navigationBars": bars, "buttons": buttons]
+            "navigationBars": bars, "buttons": buttons, "settingsSectionColors": sectionColors]
         let url = directory.appendingPathComponent("layout.json")
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: url, options: .atomic)
@@ -129,7 +165,7 @@ private struct LayoutFixture: View {
     @State private var tab = ProcessInfo.processInfo.arguments.contains("--settings") ? 1 : 0
     @State private var search = ""
     @State private var settingsSearch = ""
-    @State private var settingsPage: LibrarySettingsPage? = .diagnostics
+    @State private var settingsPage: LibrarySettingsPage? = ProcessInfo.processInfo.arguments.contains("--diagnostics") ? .diagnostics : .runtime
     @State private var settingsColumns: NavigationSplitViewVisibility = .all
     @State private var settingsCompactColumn: NavigationSplitViewColumn = .sidebar
     @State private var settingsPath = NavigationPath()
@@ -197,23 +233,29 @@ private struct LayoutFixture: View {
     }
     private func settingsDetail(_ page: LibrarySettingsPage) -> some View {
         Form {
-            Section {
-                HStack(alignment: .center, spacing: 16) {
-                    Image(systemName: page.symbol).font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
-                        .frame(width: 52, height: 52).background(page.color.gradient, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(page.title).font(.title3.bold())
-                        Text(page.summary).font(.subheadline).foregroundStyle(.secondary)
+            settingsIntroduction(page)
+            if page == .runtime {
+                Section("JIT") {
+                    Picker("JIT method", selection: .constant(0)) {
+                        Text("Built-in StikJIT").tag(0)
                     }
-                }.padding(.vertical, 6)
-            }
-            .listRowBackground(Color(uiColor: .secondarySystemGroupedBackground)
-                .background(Measure(id: "settings-section")))
-            Section("Diagnostics") {
-                Toggle("Extended logging", isOn: .constant(true))
-                Toggle("Liquid metal", isOn: .constant(false))
-                Toggle("Disable card effects", isOn: .constant(false))
-                Toggle("Use developer interface", isOn: .constant(false))
+                    Button("JIT setup") {}
+                }
+                Section {
+                    Toggle("Madeira JIT shortcut", isOn: .constant(false))
+                } footer: {
+                    Text("When LocalDevVPN cannot reach this device, Enable JIT runs your Madeira JIT shortcut.")
+                }
+                Section("Memory & sync") {
+                    LabeledContent("JIT pool", value: "Default (896 MB)")
+                }
+            } else {
+                Section("Diagnostics") {
+                    Toggle("Extended logging", isOn: .constant(true))
+                    Toggle("Liquid metal", isOn: .constant(false))
+                    Toggle("Disable card effects", isOn: .constant(false))
+                    Toggle("Use developer interface", isOn: .constant(false))
+                }
             }
         }
         .modifier(LibrarySettingsDetailMargins())

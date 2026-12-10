@@ -40,12 +40,17 @@ class LayoutEvidenceChecks(unittest.TestCase):
                     'app-identity-title': rect(26, 35, 58, 26),
                     'app-identity-build': rect(26, 62, 109, 14)}
         detail = {'settings-detail': rect(340, 90, 870, 744),
-                  'settings-section': rect(360, 110, 830, 84)}
+                  'settings-section': rect(360, 110, 830, 84),
+                  'settings-row-content': rect(380, 122, 790, 60)}
         return dict(window=rect(0, 0, 1210, 834), safeTop=32,
                     frames={**identity, **detail, 'settings-done': rect(1140, 36, 56, 36)},
                     visibleFrames=deepcopy({**identity, **detail}),
                     navigationBars=[rect(0, 32, 1210, 54)], buttons=[],
-                    captureScale=2, captureMethod='UIWindow.drawHierarchy')
+                    captureScale=2, captureMethod='UIWindow.drawHierarchy',
+                    settingsSectionColors={
+                        'topLeading': [242, 242, 247], 'topTrailing': [242, 242, 247],
+                        'outsideLeading': [242, 242, 247], 'outsideTrailing': [242, 242, 247],
+                        'insideLeading': [255, 255, 255], 'insideTrailing': [255, 255, 255]})
 
     def test_visible_settings_header_passes(self):
         self.checks['check'](self.report(), 'settings-collapsed')
@@ -60,6 +65,18 @@ class LayoutEvidenceChecks(unittest.TestCase):
         report = self.report()
         report['visibleFrames']['settings-section'].update(width=810)
         with self.assertRaisesRegex(AssertionError, 'asymmetric'):
+            self.checks['check'](report, 'settings')
+
+    def test_outer_padding_cannot_hide_square_cards(self):
+        report = self.report()
+        report['settingsSectionColors']['topLeading'] = [255, 255, 255]
+        with self.assertRaisesRegex(AssertionError, 'corner is square or clipped'):
+            self.checks['check'](report, 'settings')
+
+    def test_missing_row_padding_fails(self):
+        report = self.report()
+        report['visibleFrames']['settings-row-content'].update(x=360)
+        with self.assertRaisesRegex(AssertionError, 'lost leading padding'):
             self.checks['check'](report, 'settings')
 
     def test_stale_frames_cannot_replace_a_missing_header(self):
