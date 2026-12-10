@@ -39,14 +39,28 @@ class LayoutEvidenceChecks(unittest.TestCase):
         identity = {'app-identity': rect(14, 34, 150, 42),
                     'app-identity-title': rect(26, 35, 58, 26),
                     'app-identity-build': rect(26, 62, 109, 14)}
+        detail = {'settings-detail': rect(340, 90, 870, 744),
+                  'settings-section': rect(360, 110, 830, 84)}
         return dict(window=rect(0, 0, 1210, 834), safeTop=32,
-                    frames={**identity, 'settings-done': rect(1140, 36, 56, 36)},
-                    visibleFrames=deepcopy(identity),
+                    frames={**identity, **detail, 'settings-done': rect(1140, 36, 56, 36)},
+                    visibleFrames=deepcopy({**identity, **detail}),
                     navigationBars=[rect(0, 32, 1210, 54)], buttons=[],
                     captureScale=2, captureMethod='UIWindow.drawHierarchy')
 
     def test_visible_settings_header_passes(self):
         self.checks['check'](self.report(), 'settings-collapsed')
+
+    def test_detail_flush_with_sidebar_fails(self):
+        report = self.report()
+        report['visibleFrames']['settings-section'].update(x=340, width=850)
+        with self.assertRaisesRegex(AssertionError, 'touches detail edge'):
+            self.checks['check'](report, 'settings')
+
+    def test_unequal_detail_margins_fail(self):
+        report = self.report()
+        report['visibleFrames']['settings-section'].update(width=810)
+        with self.assertRaisesRegex(AssertionError, 'asymmetric'):
+            self.checks['check'](report, 'settings')
 
     def test_stale_frames_cannot_replace_a_missing_header(self):
         report = self.report()

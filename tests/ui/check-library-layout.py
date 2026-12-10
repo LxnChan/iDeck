@@ -44,6 +44,7 @@ def fixture(source):
     external = (ROOT / 'app/Madeira/ExternalStorageUI.swift').read_text(encoding='utf-8')
     types = header + '\n' + block(external, 'struct ExternalStorageIndicator: View')
     types += '\n' + block(source, 'private enum LibrarySettingsPage:')
+    types += '\n' + block(source, 'private struct LibrarySettingsDetailMargins:')
     navigation = block(source, '@ToolbarContentBuilder private var libraryToolbar:')
     navigation += '\n' + block(source, '@ToolbarContentBuilder private var settingsToolbar:')
     for identifier in ['library-settings', 'library-sort', 'library-add', 'settings-done']:
@@ -131,6 +132,12 @@ def check(report, name):
         assert max(centers) - min(centers) <= 4, (name, 'toolbar actions wrap', controls)
     else:
         assert frames['settings-done']['width'] >= 30, (name, 'return to library action missing', frames)
+        detail = report['visibleFrames']['settings-detail']
+        section = report['visibleFrames']['settings-section']
+        leading = section['x'] - detail['x']
+        trailing = detail['x'] + detail['width'] - section['x'] - section['width']
+        assert min(leading, trailing) >= 16, (name, 'settings section touches detail edge', leading, trailing)
+        assert abs(leading - trailing) <= 2, (name, 'settings detail margins are asymmetric', leading, trailing)
 
 
 source = (ROOT / 'app/Madeira/Library.swift').read_text(encoding='utf-8')

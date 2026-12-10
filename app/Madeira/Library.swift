@@ -2613,6 +2613,14 @@ private enum LibrarySettingsPage: String, CaseIterable, Identifiable {
     }
 }
 
+private struct LibrarySettingsDetailMargins: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .listStyle(.insetGrouped)
+            .contentMargins(.horizontal, 20, for: .scrollContent)
+    }
+}
+
 private struct LibraryCreditsSection: View {
     var body: some View {
         Section {
@@ -3126,6 +3134,7 @@ struct LibraryView: View {
                 }
             }
         }
+        .modifier(LibrarySettingsDetailMargins())
         .navigationTitle(page.title)
         .navigationBarTitleDisplayMode(.inline)
     }

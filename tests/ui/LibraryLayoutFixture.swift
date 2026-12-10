@@ -207,6 +207,8 @@ private struct LayoutFixture: View {
                     }
                 }.padding(.vertical, 6)
             }
+            .listRowBackground(Color(uiColor: .secondarySystemGroupedBackground)
+                .background(Measure(id: "settings-section")))
             Section("Diagnostics") {
                 Toggle("Extended logging", isOn: .constant(true))
                 Toggle("Liquid metal", isOn: .constant(false))
@@ -214,6 +216,7 @@ private struct LayoutFixture: View {
                 Toggle("Use developer interface", isOn: .constant(false))
             }
         }
+        .modifier(LibrarySettingsDetailMargins())
         .navigationTitle(page.title).navigationBarTitleDisplayMode(.inline)
         .background(Measure(id: "settings-detail"))
     }
