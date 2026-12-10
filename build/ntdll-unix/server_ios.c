@@ -4715,6 +4715,10 @@ void process_exit_wrapper( int status )
         ios_retire_own_fixed_base_image( dead_peb );
         ios_fdt_note_close( ios_proc_sockets[i].fd, "exit-master", dead_peb );
         close( ios_proc_sockets[i].fd );
+        {
+            extern void ios_keyed_release_process( void *peb, HANDLE pid );
+            ios_keyed_release_process( dead_peb, NtCurrentTeb()->ClientId.UniqueProcess );
+        }
         ios_proc_sockets[i].peb = NULL;
         ios_dead_pebs[__sync_fetch_and_add( &ios_dead_peb_next, 1 ) % IOS_DEAD_PEB_MAX] = dead_peb;
         /* ml571: drop this pseudo-process's fd cache and close what it held.

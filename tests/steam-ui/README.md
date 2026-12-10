@@ -559,7 +559,9 @@ only runs contended InitOnce after both basic contracts pass. Zero-timeout unmat
 wait/release must return0x102; object-type-mismatch0xc0000024 is a failure.
 Build35 failed defaults while explicit handles passed; Build36 per-process resolver
 passes the same device test. Run `python3 tests/host/check-steam-ui-keyed-events.py`
-for the production resolver ASan/UBSan concurrent/isolation/capacity regression.
+for the shared resolver and contended Wine InitOnce regression, with ASan/UBSan
+on POSIX hosts. The resolver now also applies outside Steam diagnostic sessions;
+see [process-local keyed events](../../docs/PROCESS_KEYED_EVENTS.md).
 This test does not prove CEF or library navigation stability; see latest POC results.
 
 ### SwiftShader Vulkan initialization discriminator (prepared, not device-run)

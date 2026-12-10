@@ -34,16 +34,18 @@ NTSTATUS WINAPI NtCreateSection(HANDLE *handle, ACCESS_MASK access,
 }
 
 /* Native globals are shared by iOS pseudo-processes, but server handles are
- * process-local. Never pass the main process default handle into a child.
- * Entries live for this bounded lab session; Wine closes handles on process
- * exit. Do not reuse entries for other identities or fall back on exhaustion. */
+ * process-local. This applies to InitOnce and direct NT keyed-event callers
+ * outside a diagnostic session too. The loader-created
+ * global keyed_event belongs only to the initial process.
+ *
+ * Retire entries after the owner's server connection closes. Wine then owns
+ * handle cleanup; NtClose here could target a surviving process's handle. */
 static pthread_mutex_t ios_keyed_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { PEB *peb; HANDLE pid, event; } ios_keyed_processes[128];
 static NTSTATUS ios_keyed_resolve(HANDLE *handle)
 {
-    const char *lab = getenv("MADEIRA_STEAM_UI_SESSION");
-    TEB *teb; unsigned i; NTSTATUS status=STATUS_NO_MEMORY;
-    if (*handle || !lab || strcmp(lab,"1")) return STATUS_SUCCESS;
+    TEB *teb; unsigned i, available=128; NTSTATUS status=STATUS_NO_MEMORY;
+    if (*handle) return STATUS_SUCCESS;
     teb=NtCurrentTeb();
     pthread_mutex_lock(&ios_keyed_lock);
     for(i=0;i<128;i++) {
@@ -51,30 +53,44 @@ static NTSTATUS ios_keyed_resolve(HANDLE *handle)
            ios_keyed_processes[i].pid==teb->ClientId.UniqueProcess) {
             *handle=ios_keyed_processes[i].event;status=STATUS_SUCCESS;break;
         }
-        if(!ios_keyed_processes[i].peb) {
-            status=NtCreateKeyedEvent(handle,GENERIC_READ|GENERIC_WRITE,NULL,0);
-            if(!status) {
-                ios_keyed_processes[i].peb=teb->Peb;
-                ios_keyed_processes[i].pid=teb->ClientId.UniqueProcess;
-                ios_keyed_processes[i].event=*handle;
-                dprintf(2,"[steam-ui-keyed-event-local] pid=%04x ready\n",
-                        (unsigned)(ULONG_PTR)teb->ClientId.UniqueProcess);
-            }
-            break;
+        if(!ios_keyed_processes[i].peb && available==128) available=i;
+    }
+    /* Search every live entry before reusing a hole, or a surviving owner
+     * could acquire a second event and strand waiters on its first one. */
+    if(i==128 && available<128) {
+        HANDLE event=NULL;
+        status=NtCreateKeyedEvent(&event,GENERIC_READ|GENERIC_WRITE,NULL,0);
+        if(!status) {
+            ios_keyed_processes[available].peb=teb->Peb;
+            ios_keyed_processes[available].pid=teb->ClientId.UniqueProcess;
+            ios_keyed_processes[available].event=event;
+            *handle=event;
+            dprintf(2,"[keyed-event-local] pid=%04x peb=%p ready\n",
+                    (unsigned)(ULONG_PTR)teb->ClientId.UniqueProcess,teb->Peb);
         }
     }
     pthread_mutex_unlock(&ios_keyed_lock);
     return status;
 }
 
+void ios_keyed_release_process(void *peb, HANDLE pid)
+{
+    unsigned i;
+    pthread_mutex_lock(&ios_keyed_lock);
+    for(i=0;i<128;i++)
+        if(ios_keyed_processes[i].peb==peb && ios_keyed_processes[i].pid==pid)
+            memset(&ios_keyed_processes[i],0,sizeof(ios_keyed_processes[i]));
+    pthread_mutex_unlock(&ios_keyed_lock);
+}
+
 static void ios_keyed_observe(HANDLE requested, NTSTATUS status, const char *operation)
 {
-    const char *lab = getenv("MADEIRA_STEAM_UI_SESSION");
     static unsigned samples;
-    if (!requested && (status & 0x80000000U) && lab && !strcmp(lab,"1") &&
+    if (!requested && (status & 0x80000000U) &&
         __atomic_fetch_add(&samples,1,__ATOMIC_RELAXED)<32)
-        dprintf(2,"[steam-ui-keyed-event] op=%s status=%08x pid=%04x default_handle=%p\n",
-                operation,(unsigned)status,(unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,keyed_event);
+        dprintf(2,"[keyed-event] op=%s status=%08x pid=%04x peb=%p\n",
+                operation,(unsigned)status,(unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                NtCurrentTeb()->Peb);
 }
 NTSTATUS WINAPI NtWaitForKeyedEvent(HANDLE h,const void *key,BOOLEAN alertable,const LARGE_INTEGER *timeout)
 {
