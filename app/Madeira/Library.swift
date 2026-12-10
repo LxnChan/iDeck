@@ -2617,7 +2617,6 @@ private struct LibrarySettingsDetailMargins: ViewModifier {
     func body(content: Content) -> some View {
         content
             .formStyle(.grouped)
-            .contentMargins(.horizontal, 20, for: .scrollContent)
     }
 }
 
