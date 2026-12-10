@@ -2617,7 +2617,9 @@ private struct LibrarySettingsDetailMargins: ViewModifier {
     func body(content: Content) -> some View {
         content
             .listStyle(.insetGrouped)
-            .contentMargins(.horizontal, 20, for: .scrollContent)
+            .contentMargins(.horizontal, 0, for: .scrollContent)
+            .padding(.horizontal, 20)
+            .background(Color(uiColor: .systemGroupedBackground))
     }
 }
 

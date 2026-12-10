@@ -23556,6 +23556,29 @@ static void ios_log_running_image_identity( void )
              di.dli_fname ? di.dli_fname : "?", (void *)mh, (int)getpid() );
 }
 
+/* A launch-time requirement lets the shared allocator protect a contiguous
+ * guest tail before the emulator owns its arena. The normal 16 GiB arena at
+ * the top leaves only 32 GiB contiguous on a 512 GiB iOS map. An 8 GiB arena
+ * in the lower band preserves the 48 GiB tail without changing guest sizes,
+ * fixed addresses, or commit semantics. Explicit and CEF layouts keep their
+ * existing ownership contracts. No emulator source changes are needed. */
+static int ios_compact_guest_layout(void)
+{
+    const char *request = getenv( "MADEIRA_GUEST_RESERVE_MB" );
+    char *end;
+    unsigned long long mb;
+    const char *arena = getenv( "MADEIRA_FEX_ARENA" );
+
+    if (arena && (!strcmp( arena, "probe" ) || arena[0] == '0')) return 0;
+    if (!request) request = getenv( "WINE_IOS_GUEST_RESERVE_MB" );
+    if (!request || !*request) return 0;
+    mb = strtoull( request, &end, 10 );
+    return !*end && mb == 49152 &&
+           (ULONG_PTR)host_addr_space_limit == 0x8000000000ULL &&
+           !ios_cef64_owned_layout() && !ios_steam64_layout() && !ios_sc_layout_mode &&
+           !madeira_cfg_int( "arena-mb", 0 );
+}
+
 void virtual_init(void)
 {
     const struct preload_info **preload_info = dlsym( RTLD_DEFAULT, "wine_main_preload_info" );
@@ -23640,7 +23663,9 @@ void virtual_init(void)
 
     /* ml433 (#72): hold back the only 8GB-aligned stretch in the guest band
      * before top-down placement can put furniture in it — see IOS_CAGE_BASE. */
-    if (ios_cef64_owned_layout())
+    if (ios_compact_guest_layout())
+        dprintf(2, "[guest-address-space] leaving the unused CEF cage for the compact native arena\n");
+    else if (ios_cef64_owned_layout())
         dprintf(2, "[cef64-owned] full8GiB cage held by checked native owner; legacy partial cage skipped\n");
     else if (anon_mmap_fixed( (void *)(uintptr_t)IOS_CAGE_BASE, IOS_CAGE_REAL_SIZE, PROT_NONE, 0 ) != MAP_FAILED)
     {
@@ -29019,6 +29044,7 @@ void ios_reserve_fex_arena(void)
      * giving up -- the failure mode that matters is reserving NOTHING.
      * The VM's ceiling is 63GiB, so nothing above that can ever succeed. */
     static const struct { ULONG_PTR lo, hi; SIZE_T size; const char *what; } plan[] = {
+        { 0x7200000000ull, 0x7400000000ull, 0x200000000ull, "compact lower band 8GB"  },
         { 0x7c00000000ull, 0x7fffffffffull, 0x400000000ull, "hardware high band 16GB"  },
         { 0x0800000000ull, 0x0fffffffffull, 0x200000000ull, "constrained 8GB"          },
         { 0x0400000000ull, 0x07ffffffffull, 0x200000000ull, "8GB @16-32G"              },
@@ -29032,6 +29058,8 @@ void ios_reserve_fex_arena(void)
     unsigned i;
     unsigned long long arena_task_max = 0;
     unsigned long long arena_size_cap = 0;   /* ml995 */
+    int compact = ios_compact_guest_layout();
+    unsigned int first = compact ? 0 : 1;
 
     if (done) return;
     done = 1;
@@ -29173,8 +29201,14 @@ void ios_reserve_fex_arena(void)
         }
     }
 
-    for (i = 0; i < ARRAY_SIZE(plan); i++)
+    for (i = first; i < ARRAY_SIZE(plan); i++)
     {
+        /* If the compact attempt failed, restore the unclaimed cage before
+         * trying the original arena ladder. Never replace a foreign mapping. */
+        if (compact && i == 1 && !ios_cage_holdback_live &&
+            anon_mmap_tryfixed( (void *)(uintptr_t)IOS_CAGE_BASE, IOS_CAGE_REAL_SIZE,
+                                PROT_NONE, 0 ) != MAP_FAILED)
+            ios_cage_holdback_live = 1;
         if (arena_size_cap && (unsigned long long)plan[i].size > arena_size_cap)
         {
             dprintf( 2, "[fex-arena] ml995 SKIP %s (%llu MB) -- over the %llu MB cap\n",
@@ -29203,7 +29237,7 @@ void ios_reserve_fex_arena(void)
         if (ios_cef64_owned_layout())
         {
             uint64_t held_base, held_size;
-            if (i || !madeira_cef64_hold_get(3, &held_base, &held_size) ||
+            if (i != first || !madeira_cef64_hold_get(3, &held_base, &held_size) ||
                 !madeira_cef64_hold_claim(3)) break;
             addr = held_base;
             size = held_size;
@@ -29214,7 +29248,7 @@ void ios_reserve_fex_arena(void)
 
         if (ios_steam64_layout())
         {
-            if (i) break; /* no silent fallback to the old conflicting arena */
+            if (i != first) break; /* no silent fallback to the old conflicting arena */
             addr = STEAM64_FEX_BASE;
             size = STEAM64_FEX_SIZE;
             kr = mach_vm_map(mach_task_self(), &addr, size, 0xffff, VM_FLAGS_FIXED,
@@ -29229,12 +29263,13 @@ void ios_reserve_fex_arena(void)
         /* madeira-bcd: env.MADEIRA_SC_PA_POOLS = 1 moves the first candidate 4 GB
          * up and holds the 4 GB below it (ios_sc_pa_hold_arena); without it this
          * is never taken. */
-        if (i == 0 && ios_sc_pa_hold_arena( &addr, &size )) goto sc_arena_placed;
+        if (i == first && !compact && ios_sc_pa_hold_arena( &addr, &size )) goto sc_arena_placed;
 
         /* ml802: 64KiB alignment mask. Wine's allocation granularity is 64KiB and
          * FEX asks with Alignment=0x10000; a base that is merely page-aligned
          * would make the first granule unusable and silently shrink the arena. */
-        kr = mach_vm_map( mach_task_self(), &addr, (mach_vm_size_t)size, 0xffff, VM_FLAGS_ANYWHERE,
+        kr = mach_vm_map( mach_task_self(), &addr, (mach_vm_size_t)size, 0xffff,
+                          compact && i == 0 ? VM_FLAGS_FIXED : VM_FLAGS_ANYWHERE,
                           MEMORY_OBJECT_NULL, 0, 0, PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY );
         if (kr != KERN_SUCCESS)
         {

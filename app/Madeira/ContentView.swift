@@ -3050,6 +3050,10 @@ struct ContentView: View {
                 // game's LibraryPrefs switches before, on the main thread (Game details
                 // writes those). Either one turns a switch on.
                 Self.reassertBCDSwitches(profile)
+                if let reserve = GuestAddressSpace.configure(profile.desktop == true ? nil :
+                    LibraryEntry.hostURL(ofWindowsPath: profile.windowsPath)) {
+                    logStore.log("[guest-address-space] compiled allocator requests a \(reserve) MB contiguous reservation")
+                }
                 logStore.log("[launch-route] library profile applied")
                 // madeira-bcd: a Dock session of one-time installs runs without the game's
                 // address-space holds, which leave its 32-bit setups no room.
@@ -3059,6 +3063,7 @@ struct ContentView: View {
                                  dropped.sorted().joined(separator: ", ") + " (MADEIRA_DOCK_INSTALL_LAYOUT=0 keeps them)")
                 }
             } else {
+                GuestAddressSpace.configure(nil)
                 _ = try? MadeiraConfig.applyGame(nil)   // no library game: no game's own lines
             }
 

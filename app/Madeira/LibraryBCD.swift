@@ -11,6 +11,88 @@
 
 import Foundation
 
+/// Recognize a compiled allocator requirement before the shared Wine task starts.
+/// This does not modify the executable or change its allocation contract.
+enum GuestAddressSpace {
+    static func reservationMiB(in data: Data) -> Int? {
+        func u16(_ offset: Int) -> Int {
+            guard offset >= 0, offset <= data.count - 2 else { return 0 }
+            return Int(data[offset]) | Int(data[offset + 1]) << 8
+        }
+        func u32(_ offset: Int) -> Int {
+            guard offset >= 0, offset <= data.count - 4 else { return 0 }
+            return (0..<4).reduce(0) { $0 | Int(data[offset + $1]) << ($1 * 8) }
+        }
+        guard data.count >= 64, u16(0) == 0x5a4d else { return nil }
+        let pe = u32(60)
+        guard pe >= 64, pe <= data.count - 264, u32(pe) == 0x4550,
+              u16(pe + 4) == 0x8664, u16(pe + 24) == 0x20b,
+              data.range(of: Data("MallocBinned3.cpp\0".utf8)) != nil,
+              data.range(of: Data("Binned3\0".utf16.flatMap { [UInt8($0 & 255), UInt8($0 >> 8)] })) != nil else { return nil }
+        let sections = pe + 24 + u16(pe + 20)
+        guard (1...96).contains(u16(pe + 6)), sections <= data.count - u16(pe + 6) * 40 else { return nil }
+        for index in 0..<u16(pe + 6) {
+            let section = sections + index * 40
+            let size = u32(section + 16), start = u32(section + 20)
+            guard u32(section + 36) & 0x20000000 != 0,
+                  size >= 128, start <= data.count - size else { continue }
+            // Binned3's constructor rounds 0x7fffffff down to 1 GiB, then
+            // multiplies it by 48 pools. Match both operations in executable
+            // code, alongside the engine's allocator markers.
+            var search = start..<(start + size)
+            while let constant = data.range(of: Data([0x41, 0xbc, 0xff, 0xff, 0xff, 0x7f]), in: search) {
+                let nearby = constant.upperBound..<min(constant.upperBound + 128, start + size)
+                if data.range(of: Data([0x49, 0x0f, 0xbd, 0xcc]), in: nearby) != nil,
+                   data.range(of: Data([0x48, 0x8d, 0x14, 0x40, 0x48, 0xc1, 0xe2, 0x04]), in: nearby) != nil {
+                    return 48 * 1024
+                }
+                search = constant.upperBound..<(start + size)
+            }
+        }
+        return nil
+    }
+
+    static func reservationMiB(at url: URL) -> Int? {
+        func inspect(_ executable: URL) -> Int? {
+            guard let bytes = try? executable.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  bytes > 0, bytes <= 512 * 1024 * 1024,
+                  let data = try? Data(contentsOf: executable, options: .mappedIfSafe) else { return nil }
+            return reservationMiB(in: data)
+        }
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) else { return nil }
+        if !directory.boolValue, let requirement = inspect(url) { return requirement }
+        // Steam can select the bootstrap executable or the install folder.
+        // Check the engine's normal Binaries/Win64 children as well, without
+        // walking content archives, plugins, or unrelated executables.
+        let root = directory.boolValue ? url : url.deletingLastPathComponent()
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
+                                                        options: [.skipsHiddenFiles]) else { return nil }
+        var inspected = 0
+        for case let candidate as URL in files {
+            let parts = candidate.pathComponents.dropFirst(root.pathComponents.count)
+            if parts.count > 4 || ["Content", "Engine"].contains(candidate.lastPathComponent) {
+                files.skipDescendants()
+                continue
+            }
+            guard candidate.pathExtension.lowercased() == "exe",
+                  candidate.deletingLastPathComponent().lastPathComponent == "Win64",
+                  candidate.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "Binaries" else { continue }
+            inspected += 1
+            if let requirement = inspect(candidate) { return requirement }
+            if inspected >= 16 { break }
+        }
+        return nil
+    }
+
+    @discardableResult static func configure(_ url: URL?) -> Int? {
+        unsetenv("WINE_IOS_GUEST_RESERVE_MB")
+        guard let url, let requirement = reservationMiB(at: url) else { return nil }
+        setenv("WINE_IOS_GUEST_RESERVE_MB", String(requirement), 1)
+        return requirement
+    }
+}
+
 /// What a launch exports on top of the exe, its arguments and its screen.
 enum BCDLaunch {
     /// Direct game starts need the same rule as games created later by Steam.
