@@ -65,13 +65,12 @@ enum GuestAddressSpace {
         // Steam can select the bootstrap executable or the install folder.
         // Check the engine's normal Binaries/Win64 children as well, without
         // walking content archives, plugins, or unrelated executables.
-        let root = directory.boolValue ? url : url.deletingLastPathComponent()
+        let root = (directory.boolValue ? url : url.deletingLastPathComponent()).resolvingSymlinksInPath()
         guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
                                                         options: [.skipsHiddenFiles]) else { return nil }
         var inspected = 0
         for case let candidate as URL in files {
-            let parts = candidate.pathComponents.dropFirst(root.pathComponents.count)
-            if parts.count > 4 || ["Content", "Engine"].contains(candidate.lastPathComponent) {
+            if files.level > 4 || ["Content", "Engine"].contains(candidate.lastPathComponent) {
                 files.skipDescendants()
                 continue
             }

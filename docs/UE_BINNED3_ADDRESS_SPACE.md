@@ -1,9 +1,10 @@
 # Unreal Binned3 startup address space
 
-Recovery checkpoints, both annotated and pushed without GitHub Releases:
+Recovery checkpoints, annotated and pushed without GitHub Releases:
 
 - `checkpoint/startup-settings-20261210-104300` at `985b46a`.
 - `checkpoint/guest-arena-20261210-105447` at `0cf21ef`.
+- `checkpoint/guest-paths-20261210-111200` at `2571550`.
 
 Preexisting native console work is backed up separately under
 `F:\iDeck-checkpoints\startup-settings-20261210-104300` and excluded from these
@@ -64,7 +65,8 @@ and exercises occupied-map and registration failures without overwriting a
 foreign mapping. It also checks normal callers, explicit settings, malformed
 requirements, constrained devices, and CEF exclusions. Swift tests exercise
 the production PE classifier, corrupt inputs, bootstrap lookup, and environment
-cleanup on macOS CI.
+cleanup on macOS CI. Directory traversal uses enumerator depth and resolves
+symlink roots, including macOS's temporary-directory aliases.
 
 An iPad run is still required to establish that the game proceeds to a window,
 to check its graphics path, and to measure emulator capacity during play. The
