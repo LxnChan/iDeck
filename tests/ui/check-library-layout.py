@@ -54,6 +54,9 @@ def fixture(source):
                    '@ViewBuilder private var settingsSelection:', 'private var settings:',
                    'private func switchTab(to']:
         navigation += '\n' + block(source, marker)
+    introduction = block(source, 'private func settingsIntroduction(')
+    navigation += '\n' + introduction.replace('.padding(.vertical, 6)',
+        '.padding(.vertical, 6).background(Measure(id: "settings-row-content"))')
     start = source.index('    private var settingsMenu: some View')
     end = source.index('        .onChange(of: settingsSearch)', start)
     navigation += '\n' + source[start:end] + '\n    }\n'
@@ -138,6 +141,15 @@ def check(report, name):
         trailing = detail['x'] + detail['width'] - section['x'] - section['width']
         assert min(leading, trailing) >= 16, (name, 'settings section touches detail edge', leading, trailing)
         assert abs(leading - trailing) <= 2, (name, 'settings detail margins are asymmetric', leading, trailing)
+        content = report['visibleFrames']['settings-row-content']
+        assert content['x'] - section['x'] >= 12, (name, 'settings row lost leading padding', content, section)
+        assert section['x'] + section['width'] - content['x'] - content['width'] >= 12, (name, 'settings row lost trailing padding', content, section)
+        colors = report['settingsSectionColors']
+        for edge in ['Leading', 'Trailing']:
+            corner, outside = colors['top' + edge], colors['outside' + edge]
+            inside = colors['inside' + edge]
+            assert max(abs(a - b) for a, b in zip(corner, outside)) <= 6, (name, 'settings card corner is square or clipped', edge, colors)
+            assert max(abs(a - b) for a, b in zip(inside, outside)) >= 8, (name, 'settings card background missing', edge, colors)
 
 
 source = (ROOT / 'app/Madeira/Library.swift').read_text(encoding='utf-8')
@@ -305,6 +317,7 @@ for runtime_item, device_type, existing_udid in candidates[:4]:
             print('Warning: simctl status_bar override timed out; continuing without status bar override', flush=True)
         reports = {}
         for name, flags in [('library', []), ('settings', ['--settings']),
+                            ('settings-diagnostics', ['--settings', '--diagnostics']),
                             ('settings-collapsed', ['--settings', '--collapsed-sidebar']),
                             ('settings-round-trip', ['--settings', '--round-trip']),
                             ('library-round-trip', ['--round-trip'])]:

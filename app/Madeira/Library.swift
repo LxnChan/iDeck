@@ -2616,10 +2616,8 @@ private enum LibrarySettingsPage: String, CaseIterable, Identifiable {
 private struct LibrarySettingsDetailMargins: ViewModifier {
     func body(content: Content) -> some View {
         content
-            .listStyle(.insetGrouped)
-            .contentMargins(.horizontal, 0, for: .scrollContent)
-            .padding(.horizontal, 20)
-            .background(Color(uiColor: .systemGroupedBackground))
+            .formStyle(.grouped)
+            .contentMargins(.horizontal, 20, for: .scrollContent)
     }
 }
 
