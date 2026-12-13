@@ -141,6 +141,7 @@ jobs:
       - name: Run regression and policy checks
         run: |
           set -euo pipefail
+          python3 -B tests/host/check-h264-transform.py
           echo "::group::Release and launch policy"
           python3 -B -m unittest discover -s tests/release -p 'test_*.py'
           python3 -B tests/host/check-development-signing.py
@@ -176,7 +177,6 @@ jobs:
           python3 -B tests/host/check-audio-period.py
           python3 -B tests/host/check-audio-downmix.py
           python3 -B tests/host/check-audio-wow64.py
-          python3 -B tests/host/check-h264-transform.py
           echo "::endgroup::"
           echo "::group::Mouse, touch and gamepad regressions"
           python3 -B tests/host/check-hardware-input.py

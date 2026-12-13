@@ -169,6 +169,11 @@ static NTSTATUS h264_read(struct wg_h264_transform *t, struct wg_sample *s,
         goto done;
     }
     format = t->output.guidFormat.Data1;
+#ifdef MADEIRA_H264_HOST_DIAGNOSTICS
+    fprintf(stderr, "[h264-frame] %ux%u fmt=%d strides=%d,%d,%d uv0=%u,%u uv1=%u,%u\n",
+            w,h,f->format,f->linesize[0],f->linesize[1],f->linesize[2],
+            f->data[1][0],f->data[2][0],f->data[1][f->linesize[1]],f->data[2][f->linesize[2]]);
+#endif
     cw = (w + 1) / 2; ch = (h + 1) / 2;
     plane_width = t->output.videoInfo.dwWidth;
     rows = t->output.videoInfo.dwHeight;
