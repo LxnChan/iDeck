@@ -3,7 +3,7 @@
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
 """Export committed runtime sources and tracked text build patches, never build trees."""
 import argparse
-import copy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import importlib.util
@@ -11,6 +11,7 @@ import json
 import os
 import posixpath
 from pathlib import Path, PurePosixPath
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -84,8 +85,9 @@ def discover(repo, label, manifest, expected=None):
     return result
 
 
-def tracked_patch(repo, label, manifest):
+def tracked_patch(repo, label):
     names = []
+    excluded_items = []
     for entry in git(repo, 'diff', '--no-ext-diff', '--no-renames', '--numstat',
                      '-z', 'HEAD').split(b'\0'):
         if not entry:
@@ -94,12 +96,12 @@ def tracked_patch(repo, label, manifest):
         name = raw_name.decode('utf-8')
         full_name = (label + '/' + name).lstrip('/')
         if added == b'-' or removed == b'-' or PurePosixPath(name).suffix.lower() in BINARY_SUFFIXES:
-            manifest['excluded'].append({'path': full_name, 'reason': 'binary working-tree change'})
+            excluded_items.append({'path': full_name, 'reason': 'binary working-tree change'})
         elif not excluded(full_name) and not (repo / name / '.git').exists():
             names.append(name)
     if not names:
-        return b''
-    return git(repo, 'diff', '--no-ext-diff', '--no-renames', 'HEAD', '--', *names)
+        return b'', excluded_items
+    return git(repo, 'diff', '--no-ext-diff', '--no-renames', 'HEAD', '--', *names), excluded_items
 
 
 def add_bytes(archive, name, data):
@@ -157,60 +159,105 @@ def package(output, root=ROOT, *, inherited_dependencies=None, additional_source
         repos.extend(discover(Path(os.environ.get(variable, str(root / label))).resolve(),
                               label, manifest))
     output.parent.mkdir(parents=True, exist_ok=True)
+    pigz = shutil.which('pigz')
+    compressor = None
     try:
-        with tarfile.open(output, 'w:gz', format=tarfile.PAX_FORMAT) as destination:
-            for name, path, expected, _ in verified_sources:
-                # Recheck immediately before reading so a replaced build input
-                # cannot silently become the corresponding-source archive.
-                data = path.read_bytes()
-                if hashlib.sha256(data).hexdigest() != expected:
-                    raise ValueError('downloaded source changed during export: ' + path.name)
-                add_bytes(destination, name, data)
-            for repo, label, head in repos:
-                with tempfile.TemporaryDirectory(prefix='ideck-source-archive-') as temp:
-                    exported = Path(temp) / 'source.tar'
-                    subprocess.run(['git', '-C', str(repo), 'archive', '--format=tar',
-                                    '--output', str(exported), 'HEAD'], check=True)
-                    archive_sha = file_sha(exported)
-                    count = 0
-                    with tarfile.open(exported, 'r:') as source:
-                        for member in source:
-                            name = (label + '/' + member.name).lstrip('/')
-                            if excluded(name):
-                                manifest['excluded'].append({'path': name, 'reason': 'excluded archive input'})
-                                continue
-                            path = PurePosixPath(name)
-                            if path.is_absolute() or '..' in path.parts:
-                                raise ValueError('unsafe Git archive path: ' + name)
-                            staged = copy.copy(member)
-                            staged.name = PREFIX + '/' + name
-                            staged.pax_headers = {}
-                            if staged.issym():
-                                target = posixpath.normpath(posixpath.join(
-                                    str(PurePosixPath(staged.name).parent), staged.linkname))
-                                if (PurePosixPath(staged.linkname).is_absolute() or
-                                        not target.startswith(PREFIX + '/') or '.git' in PurePosixPath(target).parts):
-                                    raise ValueError('unsafe Git archive symlink: ' + name)
-                            if staged.islnk():
-                                staged.linkname = PREFIX + '/' + (label + '/' + staged.linkname).lstrip('/')
-                            destination.addfile(staged, source.extractfile(member) if member.isfile() else None)
-                            count += 1
-                    manifest['sources'].append({'path': label or '.', 'revision': head,
-                                                'origin': origin(repo), 'git_archive_sha256': archive_sha,
-                                                'members': count})
-                patch = tracked_patch(repo, label, manifest)
-                if patch:
-                    name = 'build-changes/' + (label.replace('/', '__') or 'iDeck') + '.patch'
-                    add_bytes(destination, name, patch)
-                    manifest['patches'].append({'path': name, 'repository': label or '.',
-                                               'sha256': hashlib.sha256(patch).hexdigest()})
-            add_bytes(destination, 'SOURCE_MANIFEST.json',
-                      (json.dumps(manifest, indent=2) + '\n').encode())
+        with tempfile.TemporaryDirectory(prefix='ideck-source-archive-') as temp:
+            temp_dir = Path(temp)
+
+            def prepare_repo(item):
+                index, (repo, label, head) = item
+                exported = temp_dir / f'source-{index}.tar'
+                subprocess.run(['git', '-C', str(repo), 'archive', '--format=tar',
+                                '--output', str(exported), 'HEAD'], check=True)
+                archive_sha = file_sha(exported)
+                repo_origin = origin(repo)
+                patch, excluded_items = tracked_patch(repo, label)
+                return repo, label, head, exported, archive_sha, repo_origin, patch, excluded_items
+
+            workers = min(len(repos) or 1, os.cpu_count() or 4, 8)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                prepared = list(pool.map(prepare_repo, enumerate(repos)))
+
+            if pigz:
+                with output.open('wb') as out_stream:
+                    compressor = subprocess.Popen(
+                        [pigz, '-1', '-c'],
+                        stdin=subprocess.PIPE,
+                        stdout=out_stream,
+                    )
+                    tar_ctx = tarfile.open(
+                        fileobj=compressor.stdin,
+                        mode='w|',
+                        format=tarfile.PAX_FORMAT,
+                        bufsize=1024 * 1024,
+                    )
+                    with tar_ctx as destination:
+                        _write_bundle(destination, verified_sources, prepared, manifest)
+                    compressor.stdin.close()
+                    rc = compressor.wait()
+                    compressor = None
+                    if rc != 0:
+                        raise RuntimeError(f'pigz exited with status {rc}')
+            else:
+                with tarfile.open(output, 'w:gz', format=tarfile.PAX_FORMAT,
+                                  compresslevel=1) as destination:
+                    _write_bundle(destination, verified_sources, prepared, manifest)
     except BaseException:
+        if compressor is not None:
+            if compressor.stdin:
+                compressor.stdin.close()
+            compressor.terminate()
+            compressor.wait()
         output.unlink(missing_ok=True)
         raise
     print(f'Exported {len(repos)} Git source trees to {output}')
     return manifest
+
+
+def _write_bundle(destination, verified_sources, prepared, manifest):
+    for name, path, expected, _ in verified_sources:
+        # Recheck immediately before reading so a replaced build input
+        # cannot silently become the corresponding-source archive.
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError('downloaded source changed during export: ' + path.name)
+        add_bytes(destination, name, data)
+    for _, label, head, exported, archive_sha, repo_origin, patch, excluded_items in prepared:
+        manifest['excluded'].extend(excluded_items)
+        count = 0
+        with tarfile.open(exported, 'r:') as source:
+            for member in source:
+                name = (label + '/' + member.name).lstrip('/')
+                if excluded(name):
+                    manifest['excluded'].append({'path': name, 'reason': 'excluded archive input'})
+                    continue
+                path = PurePosixPath(name)
+                if path.is_absolute() or '..' in path.parts:
+                    raise ValueError('unsafe Git archive path: ' + name)
+                member.name = PREFIX + '/' + name
+                member.pax_headers = {}
+                if member.issym():
+                    target = posixpath.normpath(posixpath.join(
+                        str(PurePosixPath(member.name).parent), member.linkname))
+                    if (PurePosixPath(member.linkname).is_absolute() or
+                            not target.startswith(PREFIX + '/') or '.git' in PurePosixPath(target).parts):
+                        raise ValueError('unsafe Git archive symlink: ' + name)
+                if member.islnk():
+                    member.linkname = PREFIX + '/' + (label + '/' + member.linkname).lstrip('/')
+                destination.addfile(member, source.extractfile(member) if member.isfile() else None)
+                count += 1
+        exported.unlink(missing_ok=True)
+        manifest['sources'].append({'path': label or '.', 'revision': head,
+                                    'origin': repo_origin, 'git_archive_sha256': archive_sha,
+                                    'members': count})
+        if patch:
+            name = 'build-changes/' + (label.replace('/', '__') or 'iDeck') + '.patch'
+            add_bytes(destination, name, patch)
+            manifest['patches'].append({'path': name, 'repository': label or '.',
+                                        'sha256': hashlib.sha256(patch).hexdigest()})
+    add_bytes(destination, 'SOURCE_MANIFEST.json',
+              (json.dumps(manifest, indent=2) + '\n').encode())
 
 
 if __name__ == '__main__':

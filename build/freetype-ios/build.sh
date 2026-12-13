@@ -19,7 +19,17 @@ if [ ! -f "$SRC/CMakeLists.txt" ]; then
 fi
 
 
-cmake -S "$SRC" -B "$BUILD_DIR/build" -G "Unix Makefiles" \
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 8)}"
+if command -v ninja >/dev/null 2>&1; then
+  if [ -f "$BUILD_DIR/build/CMakeCache.txt" ] && ! grep -q '^CMAKE_GENERATOR:INTERNAL=Ninja$' "$BUILD_DIR/build/CMakeCache.txt"; then
+    rm -rf "$BUILD_DIR/build/CMakeCache.txt" "$BUILD_DIR/build/CMakeFiles"
+  fi
+  GEN_ARGS=(-G Ninja)
+else
+  GEN_ARGS=(-G "Unix Makefiles")
+fi
+
+cmake -S "$SRC" -B "$BUILD_DIR/build" "${GEN_ARGS[@]}" \
   -DCMAKE_SYSTEM_NAME=iOS \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
@@ -30,5 +40,5 @@ cmake -S "$SRC" -B "$BUILD_DIR/build" -G "Unix Makefiles" \
   -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON \
   -DCMAKE_C_FLAGS="-fno-stack-protector"
 
-cmake --build "$BUILD_DIR/build" -j8
+cmake --build "$BUILD_DIR/build" --parallel "$JOBS"
 echo "Done: $BUILD_DIR/build/libfreetype.a"

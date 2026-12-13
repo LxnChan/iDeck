@@ -10,6 +10,7 @@ import importlib.util
 import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -31,7 +32,13 @@ with tempfile.TemporaryDirectory(prefix='ideck-package-') as temp:
     payload = Path(temp) / 'Payload'
     payload.mkdir()
     app = payload / args.app.name
-    shutil.copytree(args.app, app)
+    if sys.platform == 'darwin':
+        clone = subprocess.run(['cp', '-cR', str(args.app), str(app)], capture_output=True)
+        if clone.returncode != 0:
+            shutil.rmtree(app, ignore_errors=True)
+            shutil.copytree(args.app, app)
+    else:
+        shutil.copytree(args.app, app)
     assert args.licenses.is_dir(), 'Complete component license directory required'
     shutil.copytree(args.licenses, app / 'licenses/components', dirs_exist_ok=True)
     source_root = Path(__file__).resolve().parents[1]
@@ -63,11 +70,13 @@ with tempfile.TemporaryDirectory(prefix='ideck-package-') as temp:
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
     details = subprocess.check_output(['codesign', '-dv', str(app)], stderr=subprocess.STDOUT, text=True)
     assert 'Signature=adhoc' in details and 'TeamIdentifier=not set' in details
-    with zipfile.ZipFile(args.output, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    stored_suffixes = {'.gz', '.xz', '.zip', '.png', '.jpg', '.jpeg', '.webp'}
+    with zipfile.ZipFile(args.output, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for f in sorted(payload.rglob('*')):
             if f.is_file() and f.name != '.DS_Store':
                 assert f.resolve().is_relative_to(payload.resolve()), 'External symlink in package'
-                z.write(f, f.relative_to(Path(temp)))
+                compress_type = zipfile.ZIP_STORED if f.suffix.lower() in stored_suffixes else zipfile.ZIP_DEFLATED
+                z.write(f, f.relative_to(Path(temp)), compress_type=compress_type)
 
 spec = importlib.util.spec_from_file_location('audit_ipa', Path(__file__).with_name('audit-ipa.py'))
 audit = importlib.util.module_from_spec(spec)

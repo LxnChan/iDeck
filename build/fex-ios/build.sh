@@ -6,7 +6,15 @@ set -eu
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 B="$R/FEX/build-ios"
 bash "$R/build/fex-ios/apply-cpuid.sh"
-cmake -S "$R/FEX" -B "$B" -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_SYSTEM_PROCESSOR=arm64 -DCMAKE_OSX_ARCHITECTURES=arm64 \
+if command -v ninja >/dev/null 2>&1; then
+    if [ -f "$B/CMakeCache.txt" ] && ! grep -q '^CMAKE_GENERATOR:INTERNAL=Ninja$' "$B/CMakeCache.txt"; then
+        rm -rf "$B/CMakeCache.txt" "$B/CMakeFiles"
+    fi
+    GEN_ARGS=(-G Ninja)
+else
+    GEN_ARGS=(-G "Unix Makefiles")
+fi
+cmake -S "$R/FEX" -B "$B" "${GEN_ARGS[@]}" -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_SYSTEM_PROCESSOR=arm64 -DCMAKE_OSX_ARCHITECTURES=arm64 \
     -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON -DCMAKE_DISABLE_FIND_PACKAGE_range-v3=ON \
     -DCMAKE_DISABLE_FIND_PACKAGE_unordered_dense=ON \

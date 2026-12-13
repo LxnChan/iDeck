@@ -30,11 +30,26 @@ GROUPS = {
                'build/madeira-d3d12/deps.sh', 'madeira-d3d12/src/',
                'madeira-d3d12/tests/native/msc_canary.mm',
                'madeira-d3d12/third_party/metal-shader-converter/',
-               'tools/build/build-native-runtime.sh', 'tools/build/build-llvm-ios.sh',
-               'tools/build/stage-metal-converter.sh'),
+               'tools/build/build-native-runtime.sh', 'tools/build/build-wine-unix.sh',
+               'tools/build/build-llvm-ios.sh', 'tools/build/stage-metal-converter.sh',
+               'tools/build/parallel-compile.py'),
+    'native_fex': ('build/fex-ios/', 'build/fex-patches/'),
+    'native_wine': ('build/ntdll-unix/', 'build/win32u-unix/', 'build/wineserver/',
+                    'build/madsync/', 'build/crypto-unix/', 'build/hidpad/',
+                    'build/diagnostics/', 'build/madeira_cfg.h',
+                    'app/Madeira/SteamUIDiagnostics.h', 'app/Madeira/Winios/WiniosGamepad.h',
+                    'app/Madeira/Winios/WiniosPadEffects.h', 'tools/build/build-wine-unix.sh',
+                    'tools/build/parallel-compile.py'),
+    'native_dxmt': ('build/dxmt-ios/build.sh', 'build/dxmt-ios/xcode27-metal-atomic.patch',
+                    'build/dxmt-patches/', 'build/madeira-d3d12/deps.sh',
+                    'madeira-d3d12/src/', 'madeira-d3d12/tests/native/msc_canary.mm',
+                    'madeira-d3d12/third_party/metal-shader-converter/',
+                    'tools/build/build-llvm-ios.sh', 'tools/build/stage-metal-converter.sh',
+                    'tools/build/parallel-compile.py'),
 }
 PINS = {'dependency': (), 'headers': ('wine',),
-        'windows': ('FEX', 'wine', 'dxmt'), 'native': ('FEX', 'wine', 'dxmt')}
+        'windows': ('FEX', 'wine', 'dxmt'), 'native': ('FEX', 'wine', 'dxmt'),
+        'native_fex': ('FEX',), 'native_wine': ('wine',), 'native_dxmt': ('dxmt',)}
 SHARED = ('tools/build/build-wine.sh', 'tools/build/setup-llvm-mingw.sh')
 SHADERS = ('tools/build/build-shader-headers.sh',)
 
@@ -48,8 +63,9 @@ def main():
     for group, prefixes in GROUPS.items():
         inputs = {}
         for name in paths:
-            shared = ((group in {'windows', 'native'} and name.startswith(SHARED + SHADERS))
-                      or (group in {'dependency', 'native'} and
+            shared = ((group in {'windows', 'native', 'native_wine'} and name.startswith(SHARED))
+                      or (group in {'windows', 'native', 'native_dxmt'} and name.startswith(SHADERS))
+                      or (group in {'dependency', 'native', 'native_wine'} and
                           (name.startswith(GROUPS['dependency']) or
                            name == 'tools/build/sync-gnutls-libs.sh')))
             # Build commands live in the versioned recipes above. Workflow

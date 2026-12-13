@@ -32,7 +32,7 @@ if not (prefix / 'lib/libavcodec.a').exists():
     with (out / 'ffmpeg-build.log').open('w') as log:
         subprocess.run([str(out / 'ffmpeg-7.1.1/configure'), *flags], cwd=build,
                        stdout=log, stderr=subprocess.STDOUT, check=True)
-        subprocess.run(['make', '-j4', 'install'], cwd=build, stdout=log,
+        subprocess.run(['make', f'-j{os.cpu_count() or 4}', 'install'], cwd=build, stdout=log,
                        stderr=subprocess.STDOUT, check=True)
 
 stubs = r'''

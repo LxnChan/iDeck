@@ -8,21 +8,25 @@ WINE_BUILD="$WINE_SRC/build-macos"
 python3 "$REPO_ROOT/build/wine-pe/apply-loader-patches.py"
 python3 "$BUILD_DIR/apply-file-patches.py"
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+CLANG=$(xcrun -sdk iphoneos -f clang)
 OBJ_DIR="$BUILD_DIR/obj"
 APP_LIB="$REPO_ROOT/app/Madeira/libntdll_unix.a"
 
 mkdir -p "$OBJ_DIR"
+QUEUE_FILE=$(mktemp "${TMPDIR:-/tmp}/ideck-ntdll-compile.XXXXXX")
+trap 'rm -f "$QUEUE_FILE"' EXIT
 
-SUCCEEDED=0
-FAILED=0
-FAILED_FILES=""
+queue_compile() {
+    local name=$1 err_path=$2
+    shift 2
+    printf '%s\0' "$#" "$name" "$err_path" "$@" >> "$QUEUE_FILE"
+}
 
 compile_one() {
     local src=$1
     local name=$2
-    echo -n "  $name... "
 
-    if xcrun -sdk iphoneos clang \
+    queue_compile "$name" "$OBJ_DIR/$name.err" "$CLANG" \
         -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
         -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing \
         -Wno-implicit-function-declaration -Wno-int-conversion \
@@ -38,14 +42,7 @@ compile_one() {
         -DWINE_UNIX_LIB -DWINE_IOS=1 \
         -Dget_thread_context=ntdll_get_thread_context \
         -Dset_thread_context=ntdll_set_thread_context \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"
-        SUCCEEDED=$((SUCCEEDED + 1))
-    else
-        echo "FAILED"
-        FAILED=$((FAILED + 1))
-        FAILED_FILES="$FAILED_FILES $name"
-    fi
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 # iOS-Madeira 2026-07-05 (Steam S0): compile a DLL's unix side into
@@ -59,8 +56,7 @@ GNUTLS_PREFIX="$REPO_ROOT/toolchains/gnutls-ios"
 compile_unixlib() {
     local src=$1 name=$2 prefix=$3
     shift 3
-    echo -n "  $name... "
-    if xcrun -sdk iphoneos clang \
+    queue_compile "$name" "$OBJ_DIR/$name.err" "$CLANG" \
         -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
         -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing \
         -Wno-implicit-function-declaration -Wno-int-conversion \
@@ -73,14 +69,7 @@ compile_unixlib() {
         -D__wine_unix_call_funcs=${prefix}_unix_call_funcs \
         -D__wine_unix_call_wow64_funcs=${prefix}_unix_call_wow64_funcs \
         "$@" \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"
-        SUCCEEDED=$((SUCCEEDED + 1))
-    else
-        echo "FAILED"
-        FAILED=$((FAILED + 1))
-        FAILED_FILES="$FAILED_FILES $name"
-    fi
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 echo "=== Building ntdll unix (iOS) ==="
@@ -159,18 +148,10 @@ compile_unixlib "$BUILD_DIR/winegstreamer_unixlib_ios.c" "winegstreamer_unixlib"
 # without the Wine include paths and config.h.  The app target links
 # VideoToolbox, CoreMedia, CoreVideo, AudioToolbox and CoreFoundation
 # (app/Madeira.xcodeproj, Frameworks phase) next to the FFmpeg archives.
-echo -n "  wg_parser_apple_ios... "
-if xcrun -sdk iphoneos clang \
+queue_compile "wg_parser_apple_ios" "$OBJ_DIR/wg_parser_apple_ios.err" "$CLANG" \
     -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
     -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing -Wall -Werror=implicit-function-declaration \
-    -c "$BUILD_DIR/wg_parser_apple_ios.c" -o "$OBJ_DIR/wg_parser_apple_ios.o" 2>"$OBJ_DIR/wg_parser_apple_ios.err"; then
-    echo "OK"
-    SUCCEEDED=$((SUCCEEDED + 1))
-else
-    echo "FAILED"
-    FAILED=$((FAILED + 1))
-    FAILED_FILES="$FAILED_FILES wg_parser_apple_ios"
-fi
+    -c "$BUILD_DIR/wg_parser_apple_ios.c" -o "$OBJ_DIR/wg_parser_apple_ios.o"
 
 for src in $WINE_SRC/dlls/ntdll/unix/*.c; do
     name=$(basename "$src" .c)
@@ -210,12 +191,7 @@ for src in $WINE_SRC/dlls/ntdll/unix/*.c; do
     esac
 done
 
-echo ""
-echo "Results: $SUCCEEDED succeeded, $FAILED failed"
-if [ -n "$FAILED_FILES" ]; then
-    echo "Failed:$FAILED_FILES"
-fi
-if [ "$FAILED" -gt 0 ]; then
+if ! python3 "$REPO_ROOT/tools/build/parallel-compile.py" "$QUEUE_FILE"; then
     echo "ERROR: incomplete Wine runtime; no archive installed" >&2
     exit 1
 fi

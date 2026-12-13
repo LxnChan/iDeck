@@ -21,7 +21,12 @@ class LegacyRuntimeDeliveryChecks(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/build-ipa.yml').read_text(encoding='utf-8')
         self.assertLess(workflow.index('run: python3 -B build/legacy-runtime/build.py'),
                         workflow.index('name: Verify and record synchronized runtime inputs'))
-        self.assertIn('check-legacy-runtime.py --require-swift', workflow)
+        ci_runner = (ROOT / 'tools/run-ci-checks.py').read_text(encoding='utf-8')
+        self.assertTrue(
+            'check-legacy-runtime.py --require-swift' in workflow
+            or ('tools/run-ci-checks.py' in workflow
+                and "'tests/host/check-legacy-runtime.py', ('--require-swift',)" in ci_runner)
+        )
         project = (ROOT / 'app/Madeira.xcodeproj/project.pbxproj').read_text(encoding='utf-8')
         for name in ['LegacyRuntime.swift', 'LegacyRuntimeCore.swift']:
             self.assertIn(name + ' in Sources', project)

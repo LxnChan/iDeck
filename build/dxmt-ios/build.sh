@@ -13,10 +13,14 @@ bash "$REPO_ROOT/build/dxmt-patches/apply.sh"
 LLVM_SRC="$REPO_ROOT/toolchains/llvm-project/llvm"
 LLVM_BUILD="$REPO_ROOT/toolchains/llvm-ios-build"
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+CLANG=$(xcrun -sdk iphoneos -f clang)
+CLANGXX=$(xcrun -sdk iphoneos -f clang++)
 OBJ_DIR="$BUILD_DIR/obj"
 OUT_LIB="$BUILD_DIR/libdxmt_unix.a"
 
 mkdir -p "$OBJ_DIR"
+QUEUE_FILE=$(mktemp "${TMPDIR:-/tmp}/ideck-dxmt-compile.XXXXXX")
+trap 'rm -f "$QUEUE_FILE"' EXIT
 # A full build must not carry removed sources or optional converter objects
 # from a previous revision into the archive.
 if [ -z "${MADEIRA_ONLY:-}" ]; then
@@ -59,74 +63,51 @@ MADEIRA_WARNINGS="-Wno-unused-parameter -Wno-missing-field-initializers \
  -Wno-missing-braces -Wno-extern-c-compat -Wno-unused-const-variable \
  -Wno-unused-private-field -Wno-microsoft-exception-spec"
 
-SUCCEEDED=0
-FAILED=0
-FAILED_FILES=""
+queue_compile() {
+    local name=$1 err_path=$2
+    shift 2
+    printf '%s\0' "$#" "$name" "$err_path" "$@" >> "$QUEUE_FILE"
+}
 
 compile_objc() {
     local src=$1 name=$2
     # MADEIRA_ONLY=<name>: recompile one object only.
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang $COMMON_FLAGS -x objective-c $INCLUDES \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+    queue_compile "$name" "$OBJ_DIR/$name.err" "$CLANG" $COMMON_FLAGS -x objective-c $INCLUDES \
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 compile_c() {
     local src=$1 name=$2 extra="${3:-}"
     # MADEIRA_ONLY=<name>: recompile one object only.
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang $COMMON_FLAGS -std=c11 -Wall $extra \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+    queue_compile "$name" "$OBJ_DIR/$name.err" "$CLANG" $COMMON_FLAGS -std=c11 -Wall $extra \
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 compile_cxx() {
     local src=$1 name=$2 extra="${3:-}"
     # MADEIRA_ONLY=<name>: recompile one object only.
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang++ $COMMON_FLAGS $CXX_FLAGS $INCLUDES $INCLUDES_DIRECTX $INCLUDES_SHADERS $LLVM_INCLUDES $AIRCONV_DEFS $extra \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+    queue_compile "$name" "$OBJ_DIR/$name.err" "$CLANGXX" $COMMON_FLAGS $CXX_FLAGS $INCLUDES $INCLUDES_DIRECTX $INCLUDES_SHADERS $LLVM_INCLUDES $AIRCONV_DEFS $extra \
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 # MADEIRA: the native D3D9 frontend and its substrate (section 8.10 step 1).
 compile_madeira_cxx() {
     local src=$1 name=$2 extra="${3:-}"
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang++ $COMMON_FLAGS $MADEIRA_CXX_FLAGS $MADEIRA_WARNINGS \
+    queue_compile "$name" "$OBJ_DIR/$name.err" "$CLANGXX" $COMMON_FLAGS $MADEIRA_CXX_FLAGS $MADEIRA_WARNINGS \
         $MADEIRA_INCLUDES $INCLUDES_DIRECTX $INCLUDES_SHADERS $MADEIRA_DEFS $extra \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 compile_madeira_c() {
     local src=$1 name=$2 extra="${3:-}"
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang $COMMON_FLAGS -std=c11 $MADEIRA_WARNINGS \
+    queue_compile "$name" "$OBJ_DIR/$name.err" "$CLANG" $COMMON_FLAGS -std=c11 $MADEIRA_WARNINGS \
         $MADEIRA_INCLUDES $INCLUDES_DIRECTX $INCLUDES_SHADERS $MADEIRA_DEFS $extra \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 # ---- madeira-d3d12 M1 canary (optional) -------------------------------------
@@ -137,13 +118,8 @@ compile_objcxx_arc() {
     local src=$1 name=$2 extra="${3:-}"
     # MADEIRA_ONLY=<name>: recompile one object only.
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang++ $COMMON_FLAGS -std=c++20 -fobjc-arc -x objective-c++ $extra \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+    queue_compile "$name" "$OBJ_DIR/$name.err" "$CLANGXX" $COMMON_FLAGS -std=c++20 -fobjc-arc -x objective-c++ $extra \
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 if [[ -f "$BUILD_DIR/../madeira-d3d12/deps.sh" ]] && \
    source "$BUILD_DIR/../madeira-d3d12/deps.sh"; then
@@ -223,14 +199,9 @@ for cpp in BlobContainer.cpp DXBCUtils.cpp ShaderBinary.cpp; do
     name=dxbc_$(basename "$cpp" .cpp)
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then continue; fi
     # ShaderBinary uses `throw`, so we can't use -fno-exceptions from CXX_FLAGS.
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang++ $COMMON_FLAGS -std=c++20 -fno-rtti \
-            $INCLUDES $INCLUDES_DIRECTX $AIRCONV_DEFS \
-            -c "$DXMT_ROOT/libs/DXBCParser/$cpp" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+    queue_compile "$name" "$OBJ_DIR/$name.err" "$CLANGXX" $COMMON_FLAGS -std=c++20 -fno-rtti \
+        $INCLUDES $INCLUDES_DIRECTX $AIRCONV_DEFS \
+        -c "$DXMT_ROOT/libs/DXBCParser/$cpp" -o "$OBJ_DIR/$name.o"
 done
 
 echo "=== MADEIRA: dxmt_madeira_native -- generated headers ==="
@@ -327,12 +298,14 @@ compile_madeira_c "$DXMT_SRC/d3d9/unix/d3d9_unix.c" d3d9_unix
 compile_madeira_c "$DXMT_SRC/d3d9/unix/d3d9_unix_table.c" d3d9_unix_table
 compile_madeira_cxx "$DXMT_SRC/d3d9/unix/d3d9_native_glue.cpp" d3d9_native_glue
 
-echo ""
-echo "Results: $SUCCEEDED succeeded, $FAILED failed"
-if [ -n "$FAILED_FILES" ]; then
-    echo "Failed:$FAILED_FILES"
-    echo "See .err files in $OBJ_DIR/"
-    exit 1
+echo "=== Compiling queued DXMT objects ==="
+if [ -n "${MADEIRA_ONLY:-}" ]; then
+    python3 "$REPO_ROOT/tools/build/parallel-compile.py" --allow-empty "$QUEUE_FILE"
+else
+    if ! python3 "$REPO_ROOT/tools/build/parallel-compile.py" "$QUEUE_FILE"; then
+        echo "See .err files in $OBJ_DIR/"
+        exit 1
+    fi
 fi
 
 echo ""

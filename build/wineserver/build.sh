@@ -5,12 +5,15 @@ BUILD_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$BUILD_DIR/../.." && pwd)"
 WINE_SRC="$REPO_ROOT/wine"
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+CLANG=$(xcrun -sdk iphoneos -f clang)
 APP_LIB="$REPO_ROOT/app/Madeira/libwineserver.a"
 SHIMS_DIR="$REPO_ROOT/build/ntdll-unix/shims"
 
 # Object files and library go in build dir
 OBJ_DIR="$BUILD_DIR/obj"
 mkdir -p "$OBJ_DIR"
+QUEUE_FILE=$(mktemp "${TMPDIR:-/tmp}/ideck-wineserver-compile.XXXXXX")
+trap 'rm -f "$QUEUE_FILE"' EXIT
 
 if [ ! -f "$WINE_SRC/build-macos/include/config.h" ]; then
     bash "$REPO_ROOT/build/setup-wine-headers.sh"
@@ -47,17 +50,16 @@ CC_FLAGS=(
     -Wno-implicit-function-declaration
 )
 
+queue_compile() {
+    local name=$1 err_path=$2
+    shift 2
+    printf '%s\0' "$#" "$name" "$err_path" "$@" >> "$QUEUE_FILE"
+}
+
 compile_one() {
     local src=$1
     local name=$2
-    echo -n "  $name... "
-    if xcrun -sdk iphoneos clang "${CC_FLAGS[@]}" -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/err-$name.txt"; then
-        echo "OK"
-    else
-        echo "FAILED (see $OBJ_DIR/err-$name.txt)"
-        cat "$OBJ_DIR/err-$name.txt"
-        return 1
-    fi
+    queue_compile "$name" "$OBJ_DIR/err-$name.txt" "$CLANG" "${CC_FLAGS[@]}" -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 # Patched files: name:source_file:replaces_in_archive
@@ -117,9 +119,11 @@ PATCHED_FILES=(
     "registry_ios:registry_ios.c:registry.o"
 )
 
+BOOTSTRAP_BASE=0
+BASE_OBJECTS=()
 if [ ! -f "$OBJ_DIR/libwineserver.a" ]; then
     echo "=== Bootstrapping unchanged wineserver members from source ==="
-    BASE_OBJECTS=()
+    BOOTSTRAP_BASE=1
     while IFS= read -r file; do
         src="$WINE_SRC/server/$file"
         name=$(basename "$src" .c)
@@ -132,19 +136,14 @@ if [ ! -f "$OBJ_DIR/libwineserver.a" ]; then
         BASE_OBJECTS+=("$OBJ_DIR/$name.o")
     done < <(sed -nE 's/^[[:space:]]+([[:alnum:]_]+\.c)[[:space:]\\]*$/\1/p' "$WINE_SRC/server/Makefile.in")
     [ "${#BASE_OBJECTS[@]}" -gt 0 ] || { echo "ERROR: no Wine server sources found" >&2; exit 1; }
-    ar rcs "$OBJ_DIR/libwineserver.a" "${BASE_OBJECTS[@]}"
 fi
 
 echo "=== Building kill wrapper (without kill macro) ==="
-echo -n "  wineserver_ios_kill... "
 # Compile WITHOUT -include wineserver_ios_kill.h to avoid recursive macro
 KILL_FLAGS=(-arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 -O2
     -I"$BUILD_DIR" -DWINE_IOS=1 -Wno-implicit-function-declaration)
-if xcrun -sdk iphoneos clang "${KILL_FLAGS[@]}" -c "$BUILD_DIR/wineserver_ios_kill.c" -o "$OBJ_DIR/wineserver_ios_kill.o" 2>"$OBJ_DIR/err-kill.txt"; then
-    echo "OK"
-else
-    echo "FAILED"; cat "$OBJ_DIR/err-kill.txt"; exit 1
-fi
+queue_compile "wineserver_ios_kill" "$OBJ_DIR/err-kill.txt" \
+    "$CLANG" "${KILL_FLAGS[@]}" -c "$BUILD_DIR/wineserver_ios_kill.c" -o "$OBJ_DIR/wineserver_ios_kill.o"
 
 case "${1:-all}" in
     all)
@@ -172,6 +171,11 @@ case "${1:-all}" in
         exit 1
         ;;
 esac
+
+python3 "$REPO_ROOT/tools/build/parallel-compile.py" "$QUEUE_FILE"
+if [ "$BOOTSTRAP_BASE" -eq 1 ]; then
+    ar rcs "$OBJ_DIR/libwineserver.a" "${BASE_OBJECTS[@]}"
+fi
 
 echo ""
 echo "=== Updating libwineserver.a ==="
@@ -266,9 +270,8 @@ done
 TMP_RENAME_DIR="$OBJ_DIR/rename"
 rm -rf "$TMP_RENAME_DIR" && mkdir -p "$TMP_RENAME_DIR"
 (cd "$TMP_RENAME_DIR" && ar x "$OBJ_DIR/libwineserver.a")
-for f in "$TMP_RENAME_DIR"/*.o; do
-    "$OBJCOPY" "${RENAME_ARGS[@]}" "$f"
-done
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 8)}"
+printf '%s\0' "$TMP_RENAME_DIR"/*.o | xargs -0 -n 1 -P "$JOBS" "$OBJCOPY" "${RENAME_ARGS[@]}"
 rm "$OBJ_DIR/libwineserver.a"
 ar rcs "$OBJ_DIR/libwineserver.a" "$TMP_RENAME_DIR"/*.o
 rm -rf "$TMP_RENAME_DIR"

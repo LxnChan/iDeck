@@ -3,11 +3,14 @@
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
 """Record source pins/link inputs and verify that packaged PE files match them."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import struct
 import subprocess
+import threading
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,22 +80,30 @@ def record(bundle):
         if actual != expected:
             raise ValueError(f'{component}: checkout differs from committed pin')
         pins[component] = actual
-    files = {}
-    for arch in REQUIRED:
-        for path in sorted((bundle / arch).iterdir()):
-            if path.suffix.lower() not in {'.dll', '.exe', '.drv', '.cpl', '.acm', '.ax', '.ocx'}:
-                continue
-            name = path.relative_to(bundle).as_posix()
-            data = path.read_bytes()
-            check_pe(name, data)
-            files[name] = {'bytes': len(data), 'sha256': sha(data)}
-    require_files(files)
-    libraries = {}
-    for name in LIBRARIES:
+    pe_paths = [
+        path
+        for arch in REQUIRED
+        for path in sorted((bundle / arch).iterdir())
+        if path.suffix.lower() in {'.dll', '.exe', '.drv', '.cpl', '.acm', '.ax', '.ocx'}
+    ]
+
+    def inspect_pe(path):
+        name = path.relative_to(bundle).as_posix()
+        data = path.read_bytes()
+        check_pe(name, data)
+        return name, {'bytes': len(data), 'sha256': sha(data)}
+
+    def inspect_lib(name):
         data = (ROOT / name).read_bytes()
         if len(data) <= 8 or not data.startswith(b'!<arch>\n'):
             raise ValueError('missing or invalid native archive: ' + name)
-        libraries[name] = {'bytes': len(data), 'sha256': sha(data)}
+        return name, {'bytes': len(data), 'sha256': sha(data)}
+
+    workers = min(max(len(pe_paths), len(LIBRARIES), 1), os.cpu_count() or 4, 8)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        files = dict(pool.map(inspect_pe, pe_paths))
+        require_files(files)
+        libraries = dict(pool.map(inspect_lib, LIBRARIES))
     patches = {path.relative_to(ROOT).as_posix(): sha(path.read_bytes())
                for directory in ('build/fex-ios', 'build/fex-patches',
                                  'build/dxmt-ios', 'build/dxmt-patches')
@@ -130,11 +141,34 @@ def verify_ipa(path, output=None):
                     {'.dll', '.exe', '.drv', '.cpl', '.acm', '.ax', '.ocx'}}
         if packaged != set(manifest['pe_files']):
             raise ValueError('packaged runtime file set differs from manifest')
-        for name, item in manifest['pe_files'].items():
-            data = archive.read(prefix + safe_path(name))
+        items = list(manifest['pe_files'].items())
+        local = threading.local()
+        opened = []
+        lock = threading.Lock()
+
+        def thread_zip():
+            handle = getattr(local, 'archive', None)
+            if handle is None:
+                handle = zipfile.ZipFile(path)
+                local.archive = handle
+                with lock:
+                    opened.append(handle)
+            return handle
+
+        def verify_one(entry):
+            name, item = entry
+            data = thread_zip().read(prefix + safe_path(name))
             check_pe(name, data)
             if len(data) != item['bytes'] or sha(data) != item['sha256']:
                 raise ValueError('packaged runtime differs from build input: ' + name)
+
+        try:
+            workers = min(len(items) or 1, os.cpu_count() or 4, 8)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(verify_one, items))
+        finally:
+            for handle in opened:
+                handle.close()
         if output:
             output.write_bytes(raw)
         print(f'IPA contains {len(manifest["pe_files"])} matching runtime files')

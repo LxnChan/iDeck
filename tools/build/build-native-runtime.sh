@@ -5,7 +5,5 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 bash "$ROOT/build/fex-ios/build.sh"
-bash "$ROOT/build/ntdll-unix/build.sh"
-bash "$ROOT/build/win32u-unix/build.sh"
-WINE_REBUILD_ALL=1 bash "$ROOT/build/wineserver/build.sh"
+bash "$ROOT/tools/build/build-wine-unix.sh"
 bash "$ROOT/build/dxmt-ios/build.sh"

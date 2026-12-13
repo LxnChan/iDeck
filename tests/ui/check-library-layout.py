@@ -206,11 +206,11 @@ def prepare_simulator_environment():
     if first_launch.returncode != 0:
         print('Running xcodebuild -runFirstLaunch...', flush=True)
         safe_run('sudo', '-n', 'xcodebuild', '-runFirstLaunch', timeout=120)
-    wait_for_runtime_mounts(OUT)
+    wait_for_runtime_mounts(OUT, stable_seconds=10)
     # Hosted images may boot their provisioned devices before runtime cleanup.
     # Retire those launch hosts only after image migration has settled.
     reset_simulator_services()
-    wait_for_runtime_mounts(OUT)
+    wait_for_runtime_mounts(OUT, stable_seconds=5)
 
 
 def log_simulator_diagnostics(device_udid: str):
@@ -273,7 +273,8 @@ for runtime_item in runtimes:
     candidates_for_runtime.sort(key=lambda pair: pair[0], reverse=True)
     if candidates_for_runtime:
         chosen = candidates_for_runtime[0][1]
-        candidates.append((runtime_item, chosen.get('deviceTypeIdentifier', chosen['name']), None))
+        reuse_udid = chosen.get('udid') if chosen.get('state') == 'Shutdown' else None
+        candidates.append((runtime_item, chosen.get('deviceTypeIdentifier', chosen['name']), reuse_udid))
         continue
 
     supported = runtime_item.get('supportedDeviceTypes') or all_types
@@ -315,17 +316,53 @@ for runtime_item, device_type, existing_udid in candidates[:4]:
             )
         except subprocess.TimeoutExpired:
             print('Warning: simctl status_bar override timed out; continuing without status bar override', flush=True)
+        scenarios = [
+            ('library', []),
+            ('settings', ['--settings']),
+            ('settings-diagnostics', ['--settings', '--diagnostics']),
+            ('settings-collapsed', ['--settings', '--collapsed-sidebar']),
+            ('settings-round-trip', ['--settings', '--round-trip']),
+            ('library-round-trip', ['--round-trip']),
+        ]
+        container = Path(output('xcrun', 'simctl', 'get_app_container', device, bundle, 'data'))
+        docs = container / 'Documents'
+        done_marker = docs / 'all-scenarios-done.txt'
+        done_marker.unlink(missing_ok=True)
+        for name, _ in scenarios:
+            (docs / f'{name}.json').unlink(missing_ok=True)
+            (docs / f'{name}.png').unlink(missing_ok=True)
+        run('xcrun', 'simctl', 'launch', device, bundle, '--all-scenarios')
+        for _ in range(180):
+            if done_marker.exists():
+                break
+            time.sleep(0.5)
+
         reports = {}
-        for name, flags in [('library', []), ('settings', ['--settings']),
-                            ('settings-diagnostics', ['--settings', '--diagnostics']),
-                            ('settings-collapsed', ['--settings', '--collapsed-sidebar']),
-                            ('settings-round-trip', ['--settings', '--round-trip']),
-                            ('library-round-trip', ['--round-trip'])]:
+        fallback_needed = []
+        for name, flags in scenarios:
+            rpath = docs / f'{name}.json'
+            cpath = docs / f'{name}.png'
+            if not (done_marker.exists() and rpath.exists() and cpath.exists()):
+                fallback_needed.append((name, flags))
+                continue
+            try:
+                report = json.loads(rpath.read_text())
+                shutil.copyfile(rpath, OUT / f'{name}.json')
+                png_path = OUT / f'{name}.png'
+                shutil.copyfile(cpath, png_path)
+                png_w, png_h = check_window_capture(png_path, report)
+                assert png_w > png_h, (name, 'screenshot is not landscape', png_w, png_h)
+                check(report, name)
+                reports[name] = report
+            except Exception as batch_exc:
+                print(f'Batch scenario {name} failed ({batch_exc}); retrying individually', flush=True)
+                fallback_needed.append((name, flags))
+
+        for name, flags in fallback_needed:
             safe_run('xcrun', 'simctl', 'terminate', device, bundle, timeout=15)
-            container = Path(output('xcrun', 'simctl', 'get_app_container', device, bundle, 'data'))
-            report_path = container / 'Documents/layout.json'
+            report_path = docs / 'layout.json'
             report_path.unlink(missing_ok=True)
-            capture_path = container / 'Documents/layout.png'
+            capture_path = docs / 'layout.png'
             capture_path.unlink(missing_ok=True)
             run('xcrun', 'simctl', 'launch', device, bundle, *flags)
             for _ in range(60):

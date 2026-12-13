@@ -14,24 +14,29 @@ WINE_SRC="$REPO_ROOT/wine"
 WINE_BUILD="$WINE_SRC/build-macos"
 NTDLL_SHIMS="$REPO_ROOT/build/ntdll-unix/shims"
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+CLANG=$(xcrun -sdk iphoneos -f clang)
 OBJ_DIR="$BUILD_DIR/obj"
 APP_LIB="$REPO_ROOT/app/Madeira/libwin32u_unix.a"
 
 mkdir -p "$OBJ_DIR"
-
-SUCCEEDED=0
-FAILED=0
-FAILED_FILES=""
+QUEUE_FILE=$(mktemp "${TMPDIR:-/tmp}/ideck-win32u-compile.XXXXXX")
+trap 'rm -f "$QUEUE_FILE"' EXIT
 
 FREETYPE_DIR="$REPO_ROOT/build/freetype-ios"
+
+queue_compile() {
+    local name=$1 err_path=$2
+    shift 2
+    printf '%s\0' "$#" "$name" "$err_path" "$@" >> "$QUEUE_FILE"
+}
 
 compile_one() {
     local src=$1
     local name=$2
     shift 2
-    echo -n "  $name... "
 
-    if xcrun -sdk iphoneos clang \
+    queue_compile "$name" "$OBJ_DIR/$name.err" \
+        "$CLANG" \
         -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
         -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing \
         -Wno-implicit-function-declaration -Wno-int-conversion \
@@ -54,14 +59,7 @@ compile_one() {
         -USONAME_LIBGNUTLS \
         -UHAVE_FT2BUILD_H \
         "$@" \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"
-        SUCCEEDED=$((SUCCEEDED + 1))
-    else
-        echo "FAILED"
-        FAILED=$((FAILED + 1))
-        FAILED_FILES="$FAILED_FILES $name"
-    fi
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 echo "=== Building win32u unix (iOS) ==="
@@ -132,13 +130,7 @@ for src in $WINE_SRC/dlls/win32u/*.c $WINE_SRC/dlls/win32u/dibdrv/*.c; do
     compile_one "$src" "$name"
 done
 
-echo ""
-echo "Results: $SUCCEEDED succeeded, $FAILED failed"
-if [ -n "$FAILED_FILES" ]; then
-    echo "Failed:$FAILED_FILES"
-fi
-
-if [ $FAILED -gt 0 ]; then
+if ! python3 "$REPO_ROOT/tools/build/parallel-compile.py" "$QUEUE_FILE"; then
     echo ""
     echo "(not linking — errors in $OBJ_DIR/<name>.err)"
     exit 1

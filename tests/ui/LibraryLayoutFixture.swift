@@ -68,7 +68,7 @@ private struct NativeMeasure: UIViewRepresentable {
 }
 @MainActor enum LayoutReport {
     static var frames: [String: CGRect] = [:]
-    static func save() {
+    static func save(name: String = "layout") {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
               let window = scene.windows.first(where: \.isKeyWindow) else { return }
         func rect(_ r: CGRect) -> [String: CGFloat] {
@@ -119,7 +119,7 @@ private struct NativeMeasure: UIViewRepresentable {
         }
         let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         guard rendered, let png = screenshot.pngData(),
-              (try? png.write(to: directory.appendingPathComponent("layout.png"), options: .atomic)) != nil else { return }
+              (try? png.write(to: directory.appendingPathComponent("\(name).png"), options: .atomic)) != nil else { return }
         // Sample the native card rather than supplying a test-only row background.
         func pixel(_ point: CGPoint) -> [Int] {
             guard let source = screenshot.cgImage,
@@ -151,7 +151,7 @@ private struct NativeMeasure: UIViewRepresentable {
             "frames": measuredFrames.mapValues(rect), "visibleFrames": visibleFrames.mapValues(rect),
             "captureScale": format.scale, "captureMethod": "UIWindow.drawHierarchy",
             "navigationBars": bars, "buttons": buttons, "settingsSectionColors": sectionColors]
-        let url = directory.appendingPathComponent("layout.json")
+        let url = directory.appendingPathComponent("\(name).json")
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: url, options: .atomic)
         }
@@ -159,13 +159,20 @@ private struct NativeMeasure: UIViewRepresentable {
 }
 
 private struct LayoutFixture: View {
+    let arguments: [String]
+    let reportName: String
+    let initialDelay: Double
+    let stepDelay: Double
+    let finalDelay: Double
+    let onComplete: (() -> Void)?
+
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject private var ideck = IDeckState.shared
     @ObservedObject private var jitState = LibraryJITState.shared
-    @State private var tab = ProcessInfo.processInfo.arguments.contains("--settings") ? 1 : 0
+    @State private var tab: Int
     @State private var search = ""
     @State private var settingsSearch = ""
-    @State private var settingsPage: LibrarySettingsPage? = ProcessInfo.processInfo.arguments.contains("--diagnostics") ? .diagnostics : .runtime
+    @State private var settingsPage: LibrarySettingsPage?
     @State private var settingsColumns: NavigationSplitViewVisibility = .all
     @State private var settingsCompactColumn: NavigationSplitViewColumn = .sidebar
     @State private var settingsPath = NavigationPath()
@@ -179,32 +186,49 @@ private struct LayoutFixture: View {
     private func enableJIT() {}
     private func updateMenuContext() {}
 
+    init(arguments: [String] = ProcessInfo.processInfo.arguments,
+         reportName: String = "layout",
+         initialDelay: Double = 1.0,
+         stepDelay: Double = 1.0,
+         finalDelay: Double = 3.0,
+         onComplete: (() -> Void)? = nil) {
+        self.arguments = arguments
+        self.reportName = reportName
+        self.initialDelay = initialDelay
+        self.stepDelay = stepDelay
+        self.finalDelay = finalDelay
+        self.onComplete = onComplete
+        _tab = State(initialValue: arguments.contains("--settings") ? 1 : 0)
+        _settingsPage = State(initialValue: arguments.contains("--diagnostics") ? .diagnostics : .runtime)
+    }
+
     var body: some View {
         // PRODUCTION_NAVIGATION_ROOT
         .task {
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: .seconds(initialDelay))
             if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
             }
-            if ProcessInfo.processInfo.arguments.contains("--collapsed-sidebar") {
-                try? await Task.sleep(for: .seconds(0.8))
+            if arguments.contains("--collapsed-sidebar") {
+                try? await Task.sleep(for: .seconds(min(stepDelay, 0.8)))
                 settingsColumns = .detailOnly
-            } else if ProcessInfo.processInfo.arguments.contains("--round-trip") {
-                try? await Task.sleep(for: .seconds(1))
+            } else if arguments.contains("--round-trip") {
+                try? await Task.sleep(for: .seconds(stepDelay))
                 switchTab(to: 0)
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .seconds(stepDelay))
                 switchTab(to: 1)
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .seconds(stepDelay))
                 settingsColumns = .detailOnly
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .seconds(stepDelay))
                 settingsColumns = .all
-                if !ProcessInfo.processInfo.arguments.contains("--settings") {
-                    try? await Task.sleep(for: .seconds(1))
+                if !arguments.contains("--settings") {
+                    try? await Task.sleep(for: .seconds(stepDelay))
                     switchTab(to: 0)
                 }
             }
-            try? await Task.sleep(for: .seconds(3))
-            LayoutReport.save()
+            try? await Task.sleep(for: .seconds(finalDelay))
+            LayoutReport.save(name: reportName)
+            onComplete?()
         }
     }
 
@@ -264,6 +288,52 @@ private struct LayoutFixture: View {
     }
 }
 
+private struct BatchLayoutRunner: View {
+    private static let scenarios: [(name: String, flags: [String])] = [
+        ("library", []),
+        ("settings", ["--settings"]),
+        ("settings-diagnostics", ["--settings", "--diagnostics"]),
+        ("settings-collapsed", ["--settings", "--collapsed-sidebar"]),
+        ("settings-round-trip", ["--settings", "--round-trip"]),
+        ("library-round-trip", ["--round-trip"]),
+    ]
+    @State private var index = 0
+
+    var body: some View {
+        if index < Self.scenarios.count {
+            let scenario = Self.scenarios[index]
+            LayoutFixture(
+                arguments: scenario.flags,
+                reportName: scenario.name,
+                initialDelay: index == 0 ? 1.0 : 0.25,
+                stepDelay: 0.45,
+                finalDelay: 1.0
+            ) {
+                LayoutReport.frames.removeAll()
+                if index + 1 < Self.scenarios.count {
+                    index += 1
+                } else {
+                    let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    let marker = directory.appendingPathComponent("all-scenarios-done.txt")
+                    try? Data("done\n".utf8).write(to: marker, options: .atomic)
+                    index += 1
+                }
+            }
+            .id(scenario.name)
+        } else {
+            Color.clear
+        }
+    }
+}
+
 @main struct LibraryLayoutSmokeApp: App {
-    var body: some Scene { WindowGroup { LayoutFixture() } }
+    var body: some Scene {
+        WindowGroup {
+            if ProcessInfo.processInfo.arguments.contains("--all-scenarios") {
+                BatchLayoutRunner()
+            } else {
+                LayoutFixture()
+            }
+        }
+    }
 }

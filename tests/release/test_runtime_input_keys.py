@@ -42,6 +42,8 @@ class RuntimeInputKeyChecks(unittest.TestCase):
             "tools/build/sync-gnutls-libs.sh": b"dependency archive staging",
             "tools/build/setup-llvm-mingw.sh": b"pinned Windows toolchain",
             "tools/build/build-native-runtime.sh": b"native build commands",
+            "tools/build/build-wine-unix.sh": b"native Wine build commands",
+            "tools/build/parallel-compile.py": b"parallel compiler runner",
             "tools/build/build-windows-runtime.sh": b"Windows build commands",
             "madeira-d3d12/src/unix/madeira_ir_unix.mm": b"native converter service",
             ".github/workflows/build-ipa.yml": b"build workflow",
@@ -78,7 +80,8 @@ class RuntimeInputKeyChecks(unittest.TestCase):
             runtime_key.main()
         values = dict(line.split("=", 1)
                       for line in output.read_text(encoding="utf-8").splitlines())
-        self.assertEqual(set(values), {"dependency", "headers", "windows", "native"})
+        self.assertEqual(set(values), {"dependency", "headers", "windows", "native",
+                                       "native_fex", "native_wine", "native_dxmt"})
         for value in values.values():
             self.assertRegex(value, r"^[0-9a-f]{64}$")
         return values
@@ -112,49 +115,56 @@ class RuntimeInputKeyChecks(unittest.TestCase):
     def test_versioned_native_bridge_invalidates_native_cache(self):
         before = self.keys()
         self.write("build/ntdll-unix/virtual_ios.c", b"updated source bridge protocol")
-        self.assert_changed_groups(before, self.keys(), {"native"})
+        self.assert_changed_groups(before, self.keys(), {"native", "native_wine"})
 
     def test_steam_load_policy_header_invalidates_native_cache(self):
         before = self.keys()
         self.write("build/ntdll-unix/steam_crashhandler_policy.h", b"updated Steam load policy")
-        self.assert_changed_groups(before, self.keys(), {"native"})
+        self.assert_changed_groups(before, self.keys(), {"native", "native_wine"})
 
     def test_versioned_cpu_and_graphics_patches_invalidate_both_runtime_caches(self):
-        for name in ("build/fex-ios/fex-cpuid-bmi-fma.patch",
-                     "build/dxmt-patches/existing.patch"):
+        expected = {
+            "build/fex-ios/fex-cpuid-bmi-fma.patch": {"windows", "native", "native_fex"},
+            "build/dxmt-patches/existing.patch": {"windows", "native", "native_dxmt"},
+        }
+        for name, groups in expected.items():
             with self.subTest(patch=name):
                 before = self.keys()
                 self.write(name, b"updated versioned patch")
-                self.assert_changed_groups(before, self.keys(), {"windows", "native"})
+                self.assert_changed_groups(before, self.keys(), groups)
                 self.write(name, self.versioned[name])
 
     def test_each_source_pin_invalidates_runtime_caches_but_not_dependencies(self):
+        expected_by_pin = {
+            "FEX": {"windows", "native", "native_fex"},
+            "wine": {"windows", "native", "native_wine", "headers"},
+            "dxmt": {"windows", "native", "native_dxmt"},
+        }
         for name in self.pins:
             with self.subTest(component=name):
                 before = self.keys()
                 original = self.pins[name]
                 self.pins[name] = "9" * 40
-                expected = {"windows", "native", "headers"} if name == "wine" else {"windows", "native"}
-                self.assert_changed_groups(before, self.keys(), expected)
+                self.assert_changed_groups(before, self.keys(), expected_by_pin[name])
                 self.pins[name] = original
 
     def test_dependency_recipe_invalidates_dependencies_and_native_cache(self):
         before = self.keys()
         self.write("build/gnutls-ios/build.sh", b"updated GnuTLS configuration")
-        self.assert_changed_groups(before, self.keys(), {"dependency", "native"})
+        self.assert_changed_groups(before, self.keys(), {"dependency", "native", "native_wine"})
 
     def test_shared_header_and_toolchain_recipes_invalidate_their_consumers(self):
         for name in ("tools/build/build-wine.sh", "tools/build/setup-llvm-mingw.sh"):
             with self.subTest(recipe=name):
                 before = self.keys()
                 self.write(name, b"updated common build behavior")
-                self.assert_changed_groups(before, self.keys(), {"headers", "windows", "native"})
+                self.assert_changed_groups(before, self.keys(), {"headers", "windows", "native", "native_wine"})
                 self.write(name, self.versioned[name])
 
     def test_dependency_staging_recipe_invalidates_native_consumers(self):
         before = self.keys()
         self.write("tools/build/sync-gnutls-libs.sh", b"updated library staging")
-        self.assert_changed_groups(before, self.keys(), {"dependency", "native"})
+        self.assert_changed_groups(before, self.keys(), {"dependency", "native", "native_wine"})
 
     def test_workflow_scheduling_and_packaging_do_not_invalidate_binaries(self):
         before = self.keys()
@@ -166,14 +176,20 @@ class RuntimeInputKeyChecks(unittest.TestCase):
                                    {"windows"})
 
     def test_native_fex_and_converter_changes_do_not_rebuild_windows_farms(self):
-        for name in ("build/fex-ios/build.sh", "tools/build/build-native-runtime.sh",
-                     "build/hidpad/hidparse_ios.c", "build/madeira_cfg.h",
-                     "app/Madeira/Winios/WiniosGamepad.h",
-                     "madeira-d3d12/src/unix/madeira_ir_unix.mm"):
+        expected = {
+            "build/fex-ios/build.sh": {"native", "native_fex"},
+            "tools/build/build-native-runtime.sh": {"native"},
+            "tools/build/build-wine-unix.sh": {"native", "native_wine"},
+            "build/hidpad/hidparse_ios.c": {"native", "native_wine"},
+            "build/madeira_cfg.h": {"native", "native_wine"},
+            "app/Madeira/Winios/WiniosGamepad.h": {"native", "native_wine"},
+            "madeira-d3d12/src/unix/madeira_ir_unix.mm": {"native", "native_dxmt"},
+        }
+        for name, groups in expected.items():
             with self.subTest(source=name):
                 before = self.keys()
                 self.write(name, b"updated native build input")
-                self.assert_changed_groups(before, self.keys(), {"native"})
+                self.assert_changed_groups(before, self.keys(), groups)
                 self.write(name, self.versioned[name])
 
     def test_windows_recipe_changes_do_not_rebuild_native_libraries(self):
