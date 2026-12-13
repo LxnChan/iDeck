@@ -104,7 +104,11 @@ static void check_pixels(const unsigned char *buf,unsigned stride,unsigned w,uns
     if(fmt==MAKEFOURCC('Y','U','Y','2')) return;
     const unsigned char *uv=buf+stride*rows;
     if(fmt==MAKEFOURCC('N','V','1','2')) {
-        for(unsigned y=0;y<ch;y++) for(unsigned x=0;x<w;x++) assert(uv[y*stride+x]==(x%2 ? 240 : 90));
+        for(unsigned y=0;y<ch;y++) for(unsigned x=0;x<w;x++) {
+            if(uv[y*stride+x]!=(x%2 ? 240 : 90))
+                fprintf(stderr,"NV12 mismatch width=%u height=%u stride=%u row=%u col=%u actual=%u expected=%u\n",w,h,stride,y,x,uv[y*stride+x],x%2 ? 240 : 90);
+            assert(uv[y*stride+x]==(x%2 ? 240 : 90));
+        }
     } else {
         for(unsigned plane=0;plane<2;plane++) for(unsigned y=0;y<ch;y++) for(unsigned x=0;x<(w+1)/2;x++)
             assert(uv[plane*(stride/2)*((rows+1)/2)+y*(stride/2)+x]==
