@@ -1611,6 +1611,7 @@ static void report_failures( struct wma_transform *transform )
 
 static NTSTATUS transform_create( struct wg_transform_create_params *params )
 {
+    static const GUID h264_es = {0x3f40f4f0,0x5622,0x4ff8,{0xb6,0xd8,0xa1,0x7a,0x58,0x4b,0xee,0x5e}};
     const WAVEFORMATEX *in = audio_format( &params->input_type );
     const WAVEFORMATEX *out = audio_format( &params->output_type );
     struct wma_transform *transform;
@@ -1623,8 +1624,7 @@ static NTSTATUS transform_create( struct wg_transform_create_params *params )
     params->transform = 0;
     if (h264_video_type(&params->input_type) &&
         (params->input_type.u.video->guidFormat.Data1 == MAKEFOURCC('H','2','6','4') ||
-         IsEqualGUID(&params->input_type.u.video->guidFormat,
-            &(const GUID){0x3f40f4f0,0x5622,0x4ff8,{0xb6,0xd8,0xa1,0x7a,0x58,0x4b,0xee,0x5e}})))
+         IsEqualGUID(&params->input_type.u.video->guidFormat, &h264_es)))
         return h264_create(params);
 
     if (!in || !out)
