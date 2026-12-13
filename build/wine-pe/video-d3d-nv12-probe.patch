@@ -1,0 +1,72 @@
+diff --git a/dlls/winegstreamer/video_decoder.c b/dlls/winegstreamer/video_decoder.c
+index 7e8b7de7..51249edc 100644
+--- a/dlls/winegstreamer/video_decoder.c
++++ b/dlls/winegstreamer/video_decoder.c
+@@ -32,6 +32,8 @@
+ #include "initguid.h"
+ 
+ #include "codecapi.h"
++#include "mfidl.h"
++#include "d3d11.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
+ WINE_DECLARE_DEBUG_CHANNEL(winediag);
+@@ -831,6 +833,46 @@ static HRESULT WINAPI transform_ProcessEvent(IMFTransform *iface, DWORD id, IMFM
+     return E_NOTIMPL;
+ }
+ 
++/* A D3D11 device manager is only useful when its device can hold the NV12
++ * frames this transform decodes into. A device that cannot (a translation
++ * layer without planar video formats) must be refused here, so the client
++ * falls back to system-memory samples as it does on a transform that is not
++ * D3D aware, rather than failing every later ProcessOutput. */
++static BOOL d3d_manager_supports_nv12(IUnknown *manager)
++{
++    D3D11_TEXTURE2D_DESC desc = {0};
++    IMFDXGIDeviceManager *dxgi;
++    ID3D11Texture2D *texture;
++    ID3D11Device *device;
++    BOOL supported = TRUE;
++    HANDLE handle;
++
++    if (FAILED(IUnknown_QueryInterface(manager, &IID_IMFDXGIDeviceManager, (void **)&dxgi)))
++        return TRUE;
++    if (SUCCEEDED(IMFDXGIDeviceManager_OpenDeviceHandle(dxgi, &handle)))
++    {
++        if (SUCCEEDED(IMFDXGIDeviceManager_GetVideoService(dxgi, handle, &IID_ID3D11Device, (void **)&device)))
++        {
++            desc.Width = 128;
++            desc.Height = 128;
++            desc.MipLevels = 1;
++            desc.ArraySize = 1;
++            desc.Format = DXGI_FORMAT_NV12;
++            desc.SampleDesc.Count = 1;
++            desc.Usage = D3D11_USAGE_DEFAULT;
++            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++            if (SUCCEEDED(ID3D11Device_CreateTexture2D(device, &desc, NULL, &texture)))
++                ID3D11Texture2D_Release(texture);
++            else
++                supported = FALSE;
++            ID3D11Device_Release(device);
++        }
++        IMFDXGIDeviceManager_CloseDeviceHandle(dxgi, handle);
++    }
++    IMFDXGIDeviceManager_Release(dxgi);
++    return supported;
++}
++
+ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
+ {
+     struct video_decoder *decoder = impl_from_IMFTransform(iface);
+@@ -841,6 +883,11 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
+     switch (message)
+     {
+     case MFT_MESSAGE_SET_D3D_MANAGER:
++        if (param && !d3d_manager_supports_nv12((IUnknown *)param))
++        {
++            WARN("The D3D11 device cannot create NV12 textures, refusing the manager.\n");
++            return MF_E_UNSUPPORTED_D3D_TYPE;
++        }
+         if (FAILED(hr = IMFVideoSampleAllocatorEx_SetDirectXManager(decoder->allocator, (IUnknown *)param)))
+             return hr;
+ 

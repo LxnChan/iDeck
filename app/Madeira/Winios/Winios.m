@@ -855,7 +855,11 @@ static void winios_game_cursor_touch(int x, int y);   /* cursor section, below *
  * what DXMT swapchains use. */
 void winios_post_touch_down(int x, int y) {
     fprintf(stderr, "[winios] post_touch_down x=%d y=%d\n", x, y); fflush(stderr);
-    winios_q_push_ev(WINIOS_EV_MOUSE, x, y, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE, 0);
+    /* The pointer arrives first and the press follows in a later poll (see
+     * winios_pProcessEvents), so a program that gates a press on the hover
+     * state of the previous frame sees the pointer over its target. */
+    winios_q_push_ev(WINIOS_EV_MOUSE, x, y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
+    winios_q_push_ev(WINIOS_EV_MOUSE, x, y, MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE, 0);
     winios_game_cursor_touch(x, y);
 }
 
@@ -939,6 +943,26 @@ BOOL winios_pProcessEvents(DWORD mask) {
         else
             winios_drv_post_mouse(e.x, e.y, e.flags, e.data, NULL);
         drained = TRUE;
+        /* A program samples its input once per frame. A press and its release
+         * (or a pointer move and the press that follows it) delivered by one
+         * poll land in the same frame, and the program never sees the button
+         * held or the pointer hovering first. Deliver one button edge per
+         * poll, and keep a press out of the poll that moved the pointer; the
+         * rest stays queued for the next poll. */
+        if (e.type == WINIOS_EV_MOUSE) {
+            const unsigned int buttons = MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP |
+                                         MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_RIGHTUP;
+            int stop = (e.flags & buttons) != 0;
+            if (!stop && (e.flags & MOUSEEVENTF_MOVE)) {
+                pthread_mutex_lock(&g_input_q.lock);
+                if (g_input_q.tail != g_input_q.head) {
+                    const winios_input_event_t *n = &g_input_q.buf[g_input_q.tail];
+                    stop = n->type == WINIOS_EV_MOUSE && (n->flags & buttons) != 0;
+                }
+                pthread_mutex_unlock(&g_input_q.lock);
+            }
+            if (stop) break;
+        }
     }
     pthread_mutex_unlock(&g_input_drain_lock);
     return drained;

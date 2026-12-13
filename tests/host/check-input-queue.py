@@ -48,8 +48,12 @@ typedef unsigned int DWORD;
 typedef void *HWND;
 #define TRUE 1
 #define FALSE 0
+#define MOUSEEVENTF_MOVE 1
 #define MOUSEEVENTF_LEFTDOWN 2
 #define MOUSEEVENTF_LEFTUP 4
+#define MOUSEEVENTF_RIGHTDOWN 8
+#define MOUSEEVENTF_RIGHTUP 16
+#define MOUSEEVENTF_ABSOLUTE 0x8000
 static _Atomic(uintptr_t) g_restore_foreground;
 static int winios_drv_foreground_if_owner(HWND hwnd) { (void)hwnd; return 0; }
 static double CACurrentMediaTime(void) { return 0; }
@@ -98,7 +102,8 @@ static void winios_drv_post_key(unsigned short vk, unsigned int flags)
 static void *poll(void *unused)
 {
     (void)unused;
-    winios_pProcessEvents(0);
+    /* One poll delivers at most one button edge; keep polling like a frame loop. */
+    while (winios_pProcessEvents(0));
     return NULL;
 }
 
@@ -157,8 +162,27 @@ int main(void)
     pause_first = 0;
     recursive_poll = 1;
     enqueue(1); enqueue(2); enqueue(3);
-    assert(winios_pProcessEvents(0));
+    while (winios_pProcessEvents(0));
     verify(3);
+
+    /* A press and its release never share a poll, and a pointer move never
+     * shares one with the press that follows it: a program that samples its
+     * input once per frame must see the button held and the pointer hovering. */
+    delivered_count = 0;
+    winios_q_push_ev(WINIOS_EV_MOUSE, 5, 6, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
+    winios_q_push_ev(WINIOS_EV_MOUSE, 5, 6, MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE, 0);
+    winios_q_push_ev(WINIOS_EV_MOUSE, 0, 0, MOUSEEVENTF_LEFTUP, 0);
+    assert(winios_pProcessEvents(0) && delivered_count == 1);
+    assert(delivered[0].flags == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE));
+    assert(winios_pProcessEvents(0) && delivered_count == 2);
+    assert(delivered[1].flags == (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE));
+    assert(winios_pProcessEvents(0) && delivered_count == 3);
+    assert(delivered[2].flags == MOUSEEVENTF_LEFTUP);
+    assert(!winios_pProcessEvents(0));
+    /* Plain moves still drain together. */
+    delivered_count = 0;
+    for (int i = 0; i < 5; i++) winios_q_push_ev(WINIOS_EV_MOUSE, i, 0, MOUSEEVENTF_MOVE, 0);
+    assert(winios_pProcessEvents(0) && delivered_count == 5);
 
     /* Many polling threads repeatedly see the same shared queue, including
      * wraparound of its producer/consumer cursors, without reordering events. */
@@ -170,7 +194,7 @@ int main(void)
         verify(180);
         assert(!winios_pProcessEvents(0));
     }
-    puts("PASS: production input FIFO, concurrent down/up/key delivery, producer independence and recursive nonblocking polls");
+    puts("PASS: production input FIFO, concurrent down/up/key delivery, one button edge per poll, hover before press, producer independence and recursive nonblocking polls");
     return 0;
 }
 '''
