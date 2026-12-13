@@ -163,7 +163,14 @@ int main(void) {
         sample=(struct wg_sample){.size=large[0].n};
         assert(!h264_push(t,&sample,large[0].p,&hr)&&hr==S_OK);
         sample=(struct wg_sample){.max_size=sizeof(buf),.stride=128};
-        assert(!h264_read(t,&sample,buf,&hr)&&hr==MF_E_TRANSFORM_STREAM_CHANGE);
+        assert(!h264_read(t,&sample,buf,&hr));
+        /* A flushed decoder may retain the previous stream's reorder delay.
+         * End the single-frame replacement stream before requiring output. */
+        if(hr==MF_E_TRANSFORM_NEED_MORE_INPUT) {
+            assert(!h264_reset(t,TRUE));
+            assert(!h264_read(t,&sample,buf,&hr));
+        }
+        assert(hr==MF_E_TRANSFORM_STREAM_CHANGE);
         assert(!h264_read(t,&sample,buf,&hr)&&hr==S_OK);
         check_pixels(buf,sample.stride,48,32,formats[k]);
         assert(!h264_destroy(t));
