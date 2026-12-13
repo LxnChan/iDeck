@@ -173,7 +173,7 @@ int main(void) {
 '''
 source = out / 'test.c'
 source.write_text(stubs + '\n#include "' + str(root / 'build/ntdll-unix/wg_h264_transform_ios.c') + '"\n' + arrays + main)
-subprocess.run(['clang', '-DMADEIRA_H264_HOST_DIAGNOSTICS', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+subprocess.run(['clang', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                 '-I' + str(prefix / 'include'), str(source), '-L' + str(prefix / 'lib'),
                 '-lavcodec', '-lavutil', '-lm', '-lpthread', '-o', str(out / 'test')], check=True)
 subprocess.run([str(out / 'test')], check=True)

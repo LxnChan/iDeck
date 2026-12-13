@@ -90,3 +90,11 @@ rate-limited per process (`MADEIRA_DIAG=1` lifts the `[wma]` cap).
   FFmpeg 7.1.1 on a POSIX host and checks generated Annex B pictures, output
   formats, padded stride, buffer retries, timestamps, resolution changes, flush
   and drain under ASan/UBSan. No game assets are used.
+
+The FFmpeg 7.1.1 build also applies upstream commit
+`9ddab572c0bae2cbde7f15f2c56911e8a48dea3b` (ticket 11357), retained as
+`build/ffmpeg/h264-arm-bipred.patch`. On ARM, weighted B-frame prediction
+could overlap U/V scratch pixels at a 16-byte stride; the upstream change
+separates those planes. The generated colored B-frame regression detects it.
+The accompanying SEI dependency overlay includes the shared AOM cleanup object
+in H.264-only builds. Both changes apply to host tests and the iOS runtime.
