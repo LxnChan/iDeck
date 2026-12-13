@@ -18,6 +18,9 @@ prefix = Path(os.environ.get('H264_HOST_FFMPEG', out / 'prefix'))
 if not (prefix / 'lib/libavcodec.a').exists():
     with tarfile.open(root / 'build/ffmpeg/src/ffmpeg-7.1.1.tar.xz') as archive:
         archive.extractall(out, filter='data')
+    import sys
+    subprocess.run([sys.executable, str(root / 'build/ffmpeg/apply-h264-sei-dependency.py'),
+                    str(out / 'ffmpeg-7.1.1')], check=True)
     build = out / 'ffmpeg-build'
     build.mkdir(exist_ok=True)
     flags = ['--prefix=' + str(prefix), '--cc=clang', '--disable-everything',

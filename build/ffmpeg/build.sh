@@ -88,6 +88,10 @@ if [ ! -f "$SRC/configure" ]; then
     tar -C "$OBJ_DIR" -xJf "$TARBALL"
 fi
 
+# FFmpeg 7.1.1's shared H.264/HEVC SEI reset calls AOM cleanup even when
+# HEVC is disabled. Include that LGPL helper in a minimal H.264 build.
+python3 "$ROOT/build/ffmpeg/apply-h264-sei-dependency.py" "$SRC"
+
 # ------------------------------------------------------------------ configure
 HOSTFLAGS="-arch arm64 -isysroot $SDK -miphoneos-version-min=17.0"
 CONFIG_ARGS=(
