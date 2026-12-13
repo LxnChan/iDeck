@@ -78,8 +78,8 @@ rate-limited per process (`MADEIRA_DIAG=1` lifts the `[wma]` cap).
   FFmpeg's own encoders at several rates and channel counts, drives them
   through the `wg_transform` entries the way `wma_decoder.c` does, to s16 and
   to float, with the parameter search on and off, and requires audio with the
-  right level and fundamental back. Also checks that 64-bit callers keep the
-  stub table by default. Bit-reservoir (superframe) streams are not covered:
+  right level and fundamental back. Also checks that 64-bit callers use the
+  shared media backend by default and retain the explicit stub opt-out. Bit-reservoir (superframe) streams are not covered:
   FFmpeg cannot encode them.
 - `tests/x86/wma-x86.c` (`build-wma-test.sh`): a 32-bit program that
   reaches the WMA decoder exactly as FAudio does and checks that the decoded

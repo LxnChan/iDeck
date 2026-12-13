@@ -11,6 +11,9 @@ section = source.split('final class MetalHostView: UIView {', 1)[1]
 method = section[section.index('    override func hitTest'):section.index('    override var isHidden')]
 stubs = r'''
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 class UIEvent {}
 class Controller { var presentedViewController: Controller? }
 class UIView {

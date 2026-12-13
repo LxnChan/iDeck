@@ -36,8 +36,8 @@
 # build/ffmpeg/src/ (as build/gnutls-ios/src/ tracks GnuTLS, GMP and nettle):
 # it is the corresponding source of the archives the app links, and the build
 # needs no network. It is checked against build/ffmpeg/src/SHA256SUMS before
-# anything is extracted; a mismatch aborts. No patches are applied. The
-# checksum is the one pinned when the tarball was downloaded from
+# anything is extracted; a mismatch aborts. The H.264 dependency and upstream
+# ARM correction overlays below are applied after extraction. The checksum is the one pinned when the tarball was downloaded from
 # https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz.
 #
 # Re-runnable: configure runs again only when the configure arguments change
