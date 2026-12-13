@@ -18,8 +18,8 @@
 #     protocol), never a URL. No muxers.
 #   - libswresample, libavutil.
 #
-# Deliberately NO H.264, HEVC or AAC decoder or parser: those streams are
-# decoded by Apple's VideoToolbox / AudioToolbox
+# H.264 elementary-stream MFT clients use the LGPL h264 decoder. File-source
+# H.264/HEVC and AAC continue through Apple's VideoToolbox / AudioToolbox
 # (build/ntdll-unix/wg_parser_apple_ios.c); mov's stsd/avcC/esds and stss
 # already carry what a parser would add.
 #
@@ -111,6 +111,7 @@ CONFIG_ARGS=(
     --disable-everything
     --enable-decoder=wmav1,wmav2,wmapro,wmalossless,xma1,xma2
     --enable-decoder=mp1,mp2,mp3
+    --enable-decoder=h264
     --enable-decoder=pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le
     --enable-demuxer=mp3,wav,mov
     --enable-parser=mpegaudio

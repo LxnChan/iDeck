@@ -30,11 +30,8 @@ for need in [wine_build / "include/config.h", wine_build / "include/mfobjects.h"
         sys.exit("SKIP-FAIL: %s is missing; point MADEIRA_WINE_BUILD at a configured Wine tree" % need)
 
 # ------------------------------------------------------------------ 64-bit default
-# The binder hands 64-bit (ARM64EC) callers the real table only with MADEIRA_WG_64BIT=1; by
-# default they get the generic stub table, as before this series.  32-bit callers get the
-# wow64 table.
-# The branch is only entered for a wow64 caller or with the switch, so a 64-bit caller without
-# it reaches the generic fallback (the stub table), byte for byte the path it took before.
+# Both architectures use the real table. 64-bit callers may opt out with
+# MADEIRA_WG_64BIT=0; 32-bit callers continue through their existing thunks.
 virtual = (ntdll_unix / "virtual_ios.c").read_text()
 head = '} else if (match && strstr(match, "winegstreamer") && (wow || ios_wg_64bit_opted_in())) {'
 assert virtual.count('strstr(match, "winegstreamer")') == 1, "exactly one winegstreamer branch"
@@ -44,12 +41,12 @@ branch = branch[:branch.index("} else if", 10)]
 assert "funcs_wow64 = (const void *)winegstreamer_unix_call_wow64_funcs;" in branch
 helper = virtual[virtual.index("static BOOL ios_wg_64bit_opted_in(void)"):]
 helper = helper[:helper.index("}") + 1]
-assert 'getenv( "MADEIRA_WG_64BIT" )' in helper and "e[0] == '1'" in helper, helper
+assert 'getenv( "MADEIRA_WG_64BIT" )' in helper and "e[0] == '0'" in helper, helper
 fallback = virtual[virtual.index("using stub table"):]
 fallback = fallback[:fallback.index("ios_bind_unixlib_table")]
 assert "funcs64 = (const void *)ios_stub_unix_call_table;" in fallback
 assert "winegstreamer" not in fallback
-print("PASS: 64-bit callers reach the generic stub fallback unless MADEIRA_WG_64BIT=1; "
+print("PASS: 64-bit callers use the shared backend unless MADEIRA_WG_64BIT=0; "
       "32-bit callers get the wow64 table")
 
 # ------------------------------------------------------------------ host FFmpeg

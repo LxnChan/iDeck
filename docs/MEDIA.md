@@ -15,24 +15,28 @@ three things that Windows programs use every day have no decoder:
 This port supplies that unix side in `libntdll_unix.a`, bound by name in
 `load_builtin_unixlib()` (`build/ntdll-unix/virtual_ios.c`).
 
-**By default only 32-bit (WoW64) processes get it.** A 64-bit (ARM64EC)
-process gets the generic stub table, which is what every module without a
-unix side gets and what `winegstreamer` got before this code existed, so the
-64-bit engine behaves exactly as it did. `MADEIRA_WG_64BIT=1` opts 64-bit
-processes in (they also need an arm64ec `winegstreamer.dll`, which is not
-shipped).
+Both 32-bit (WoW64) and 64-bit (ARM64EC) processes use the backend by default.
+`MADEIRA_WG_64BIT=0` restores the generic stub table for 64-bit processes.
+
+H.264 elementary-stream MFT clients (including Electra) use the LGPL
+libavcodec decoder in `wg_h264_transform_ios.c`. It accepts Annex B access
+units and sequence headers, supplies NV12/I420/IYUV/YV12/YUY2, retains frames
+across buffer retries and format negotiation, and supports flush and drain.
+This software path uses one decoder thread. Actual game playback and its
+performance still require device validation. MP4 file-source video continues
+to use VideoToolbox. Unsupported bit depths and chroma formats fail explicitly.
 
 ## Pieces
 
 | File | What it is |
 |---|---|
-| `build/ntdll-unix/winegstreamer_unixlib_ios.c` | Both unix call tables (entry for entry with `dlls/winegstreamer/unixlib.h`), the wow64 thunks, and the `wg_transform` subset `wma_decoder.c` uses, on libavcodec: WMA v1/v2/Pro/Lossless and XMA1/2 only. Other transforms (AAC, H.264, WMV, resampler, colour converter) are refused at create, and `wg_muxer` returns `STATUS_NOT_IMPLEMENTED`. |
+| `build/ntdll-unix/winegstreamer_unixlib_ios.c` | Both unix call tables (entry for entry with `dlls/winegstreamer/unixlib.h`), the wow64 thunks, and the `wg_transform` subset `wma_decoder.c` uses, on libavcodec: WMA v1/v2/Pro/Lossless and XMA1/2 only. Other transforms (AAC, WMV, resampler, color converter) are refused at create, and `wg_muxer` returns `STATUS_NOT_IMPLEMENTED`. |
 | `build/ntdll-unix/wg_parser_av_ios.c` | The `wg_parser` core, `#include`d by the file above: the PE read thread's pull protocol as an AVIOContext, libavformat demux (mp3, wav, mov), MPEG audio / PCM decode through libavcodec + libswresample, a packet queue, B-frame reordering, keyframe seek with exact trim, and conversion to the formats `quartz_parser.c` / `media_source.c` ask for. |
 | `build/ntdll-unix/wg_parser_apple_ios.c` | H.264/HEVC on VideoToolbox (NV12 out) and AAC on an AudioToolbox AudioConverter (float PCM out). Its own translation unit with no Wine or FFmpeg header. |
 | `build/ntdll-unix/wg_parser_backend_ios.h` | The contract between the core and a decoder backend; plain C types only, so the host test can supply stub backends. |
 | `build/ffmpeg/build.sh` | FFmpeg 7.1.1, pinned by SHA-256, LGPL-only configuration. |
 
-FFmpeg is built with no H.264, HEVC or AAC decoder or parser: those streams go
+FFmpeg also includes the H.264 MFT decoder. It has no HEVC or AAC decoder or parser: those streams go
 to the platform decoders. See `THIRD-PARTY-NOTICES.md` for the exact component
 list and its licence.
 
@@ -50,7 +54,7 @@ Environment variables (`env.NAME = value` in `madeira.cfg`):
 
 | Variable | Default | Effect |
 |---|---|---|
-| `MADEIRA_WG_64BIT` | off | `1`: 64-bit processes get the real unix side too (see above). |
+| `MADEIRA_WG_64BIT` | on | `0`: 64-bit processes use the generic stub table. |
 | `MADEIRA_WG_PARSER` | on | `0`: `wg_parser_create` returns `STATUS_NOT_IMPLEMENTED` again, as before this series; quartz and the MF source then fail the way they did. The WMA decoder is unaffected. |
 | `MADEIRA_WG_VIDEO` | on | `0`: MP3/WAV only; an MP4/MOV is refused at connect. |
 | `MADEIRA_WG_VIDEO_FORMAT` | `nv12` | Native format a video stream reports: `nv12`, `i420`, `yv12`, `yuy2`, `rgb32`, `argb32` or `abgr32`. |
@@ -81,3 +85,8 @@ rate-limited per process (`MADEIRA_DIAG=1` lifts the `[wma]` cap).
   reaches the WMA decoder exactly as FAudio does and checks that the decoded
   PCM has the 440 Hz fundamental it was encoded from. Exit 62 pass, 63 decode
   failed, 64 class not registered, 65 watchdog.
+
+- `tests/host/check-h264-transform.py`: compiles the production transform against
+  FFmpeg 7.1.1 on a POSIX host and checks generated Annex B pictures, output
+  formats, padded stride, buffer retries, timestamps, resolution changes, flush
+  and drain under ASan/UBSan. No game assets are used.

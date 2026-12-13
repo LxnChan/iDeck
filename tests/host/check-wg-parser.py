@@ -6,7 +6,7 @@
    upstream wg_parser.c thunks for wow64 (X64) has a wow64 thunk here, the kill switches
    (MADEIRA_WG_PARSER=0 -> STATUS_NOT_IMPLEMENTED in create; MADEIRA_WG_VIDEO=0 -> no MP4) are
    wired, the round tag is logged, the Apple backend TU is built and archived, and the iOS FFmpeg
-   configuration (build/ffmpeg/build.sh) has the mov demuxer and NO H.264/HEVC/AAC decoder, and the
+   configuration (build/ffmpeg/build.sh) has the mov demuxer and H.264 MFT decoder, with no HEVC/AAC decoder, and the
    app target links the FFmpeg archives and the Apple media frameworks.
 2. Builds a host (Linux) FFmpeg 7.1.1 from the same pinned tarball with the same component set as
    build/ffmpeg/build.sh (mp3/wav/mov demuxers, mpegaudio parser, mp1/mp2/mp3 + PCM decoders), plus
@@ -94,7 +94,8 @@ args = args[:args.index("\n)\n")]
 assert "--enable-demuxer=mp3,wav,mov" in args, "mov demuxer"
 for flag in ["--disable-gpl", "--disable-nonfree", "--disable-version3", "--disable-everything"]:
     assert flag in args, ("LGPL-only configuration", flag)
-for bad in ["h264", "hevc", "aac"]:
+assert "--enable-decoder=h264" in args, "H.264 elementary-stream MFT decoder"
+for bad in ["hevc", "aac"]:
     assert not re.search(r"--enable-(decoder|parser)=[^\n]*\b%s\b" % bad, args), ("patent-encumbered decoder enabled", bad)
 pbx = (root / "app/Madeira.xcodeproj/project.pbxproj").read_text()
 phase = pbx[pbx.index("isa = PBXFrameworksBuildPhase;"):]
@@ -104,7 +105,7 @@ for fw in ["VideoToolbox", "CoreMedia", "CoreVideo", "AudioToolbox", "CoreFounda
 for lib in ["libavformat", "libavcodec", "libswresample", "libavutil"]:
     assert "/* %s.a in Frameworks */" % lib in phase, ("FFmpeg archive not linked", lib)
 print("PASS: call tables match enum unix_funcs; wow64 thunks; kill switches (MADEIRA_WG_PARSER, MADEIRA_WG_VIDEO); "
-      "Apple backend built/archived/linked; FFmpeg has mov and no H.264/HEVC/AAC decoder")
+      "Apple backend built/archived/linked; FFmpeg has mov and H.264 MFT decoding; HEVC/AAC use platform decoders")
 
 # ------------------------------------------------------------------ 2. host FFmpeg
 tarball = os.environ.get("MADEIRA_FFMPEG_TARBALL") or str(root / "build/ffmpeg/src/ffmpeg-7.1.1.tar.xz")

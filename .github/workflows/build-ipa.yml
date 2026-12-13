@@ -176,12 +176,14 @@ jobs:
           python3 -B tests/host/check-audio-period.py
           python3 -B tests/host/check-audio-downmix.py
           python3 -B tests/host/check-audio-wow64.py
+          python3 -B tests/host/check-h264-transform.py
           echo "::endgroup::"
           echo "::group::Mouse, touch and gamepad regressions"
           python3 -B tests/host/check-hardware-input.py
           python3 -B tests/host/check-mouse-buttons.py
           python3 -B tests/host/check-input-queue.py
           python3 -B tests/host/check-crosshair-input.py
+          python3 -B tests/host/check-game-surface-routing.py
           python3 -B tests/host/check-touch-gamepad.py
           python3 -B tests/host/check-touch-mapped-input.py
           python3 -B tests/host/check-gamepad.py

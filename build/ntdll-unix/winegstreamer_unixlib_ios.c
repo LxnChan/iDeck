@@ -59,9 +59,9 @@
  * wg_parser_apple_ios.c) for the Media Foundation source; MADEIRA_WG_VIDEO=0
  * restores the MP3/WAV-only parser.
  *
- * wg_transform_create also REFUSES anything that is not a WMA family stream.
- * winegstreamer's other transforms (aac, h264, wmv, the resampler, the colour
- * converter) are real GStreamer pipelines with no libavcodec replacement here,
+ * wg_h264_transform_ios.c supplies elementary-stream H.264 transforms for
+ * MFT clients that provide their own demuxed access units. Other transforms
+ * (AAC, WMV, resampler, color converter) are refused,
  * and a transform that accepts an H.264 stream and then emits nothing is worse
  * for the caller than one that never opened.
  *
@@ -1607,6 +1607,8 @@ static void report_failures( struct wma_transform *transform )
 /***********************************************************************
  *           wg_transform_create
  */
+#include "wg_h264_transform_ios.c"
+
 static NTSTATUS transform_create( struct wg_transform_create_params *params )
 {
     const WAVEFORMATEX *in = audio_format( &params->input_type );
@@ -1619,6 +1621,11 @@ static NTSTATUS transform_create( struct wg_transform_create_params *params )
     int err;
 
     params->transform = 0;
+    if (h264_video_type(&params->input_type) &&
+        (params->input_type.u.video->guidFormat.Data1 == MAKEFOURCC('H','2','6','4') ||
+         IsEqualGUID(&params->input_type.u.video->guidFormat,
+            &(const GUID){0x3f40f4f0,0x5622,0x4ff8,{0xb6,0xd8,0xa1,0x7a,0x58,0x4b,0xee,0x5e}})))
+        return h264_create(params);
 
     if (!in || !out)
     {
@@ -1790,6 +1797,7 @@ fail:
 
 static NTSTATUS transform_destroy( wg_transform_t handle )
 {
+    if (h264_get(handle)) return h264_destroy(h264_get(handle));
     struct wma_transform *transform = get_transform( handle );
 
     if (!transform) return STATUS_INVALID_HANDLE;
@@ -1827,6 +1835,7 @@ static NTSTATUS transform_destroy( wg_transform_t handle )
 static NTSTATUS transform_push_data( wg_transform_t handle, struct wg_sample *sample,
                                      const void *data, HRESULT *result )
 {
+    if (h264_get(handle)) return h264_push(h264_get(handle), sample, data, result);
     struct wma_transform *transform = get_transform( handle );
     NTSTATUS status;
 
@@ -1898,6 +1907,7 @@ static NTSTATUS transform_push_data( wg_transform_t handle, struct wg_sample *sa
 static NTSTATUS transform_read_data( wg_transform_t handle, struct wg_sample *sample,
                                      void *data, HRESULT *result )
 {
+    if (h264_get(handle)) return h264_read(h264_get(handle), sample, data, result);
     struct wma_transform *transform = get_transform( handle );
     size_t avail, copy, frames;
 
@@ -1964,6 +1974,7 @@ static NTSTATUS transform_read_data( wg_transform_t handle, struct wg_sample *sa
  */
 static NTSTATUS transform_get_output_type( wg_transform_t handle, struct wg_media_type *type )
 {
+    if (h264_get(handle)) return h264_get_output(h264_get(handle), type);
     struct wma_transform *transform = get_transform( handle );
     UINT32 size;
 
@@ -1989,6 +2000,7 @@ static NTSTATUS transform_get_output_type( wg_transform_t handle, struct wg_medi
 
 static NTSTATUS transform_set_output_type( wg_transform_t handle, const struct wg_media_type *type )
 {
+    if (h264_get(handle)) return h264_set_output(h264_get(handle), type);
     struct wma_transform *transform = get_transform( handle );
     const WAVEFORMATEX *out = audio_format( type );
     enum AVSampleFormat sample_fmt;
@@ -2099,7 +2111,14 @@ static NTSTATUS wma_transform_get_status( void *args )
 {
     struct wg_transform_get_status_params *params = args;
     struct wma_transform *transform = get_transform( params->transform );
+    struct wg_h264_transform *video = h264_get(params->transform);
 
+    if (video) {
+        pthread_mutex_lock(&video->lock);
+        params->accepts_input = !video->draining;
+        pthread_mutex_unlock(&video->lock);
+        return STATUS_SUCCESS;
+    }
     if (!transform) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &transform->lock );
     params->accepts_input = (transform->pcm_len == transform->pcm_pos);
@@ -2109,6 +2128,7 @@ static NTSTATUS wma_transform_get_status( void *args )
 
 static NTSTATUS wma_transform_drain( void *args )
 {
+    if (h264_get(*(wg_transform_t *)args)) return h264_reset(h264_get(*(wg_transform_t *)args), TRUE);
     struct wma_transform *transform = get_transform( *(wg_transform_t *)args );
     NTSTATUS status;
 
@@ -2139,6 +2159,7 @@ static NTSTATUS wma_transform_drain( void *args )
 
 static NTSTATUS wma_transform_flush( void *args )
 {
+    if (h264_get(*(wg_transform_t *)args)) return h264_reset(h264_get(*(wg_transform_t *)args), FALSE);
     struct wma_transform *transform = get_transform( *(wg_transform_t *)args );
 
     if (!transform) return STATUS_INVALID_HANDLE;

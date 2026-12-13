@@ -19,11 +19,23 @@ import os.log
 // the UIWindow (classic game setup, no SwiftUI management). The SwiftUI-
 // hosted MetalBackedView remains as a transparent layout placeholder that
 // tracks geometry and handles touch input. The host view sits on top of
-// the window but has interaction disabled, so touches fall through to the
-// SwiftUI hierarchy (and thus to the placeholder's touch handlers).
+// the window and routes hits to the placeholder's existing touch handlers.
 
 /// Raw window-level host for the presenting CAMetalLayer.
 final class MetalHostView: UIView {
+    // The native presentation surface can cover a SwiftUI sibling that wins
+    // hit testing over the transparent placeholder. Resolve input at the same
+    // window-level surface that presents the game, using the existing handlers.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled,
+              let target = MetalBackedView.keyboardTarget,
+              let window, target.window === window,
+              !LibraryModel.shared.blocksGameplayTouch,
+              !(IDeckState.enabled && IDeckState.shared.menu),
+              window.rootViewController?.presentedViewController == nil,
+              bounds.contains(point) else { return nil }
+        return target.hitTest(convert(point, to: target), with: event)
+    }
     override var isHidden: Bool {
         didSet { SteamDownloadBackground.shared.renderingActive = !isHidden }
     }
@@ -39,7 +51,7 @@ final class MetalHostView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         GamepadEventClaim.install(on: self)
-        isUserInteractionEnabled = false   // touches fall through to SwiftUI
+        isUserInteractionEnabled = true
         backgroundColor = .black
         contentScaleFactor = UIScreen.main.scale
         metalLayer.device = MTLCreateSystemDefaultDevice()
