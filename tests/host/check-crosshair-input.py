@@ -199,7 +199,7 @@ for desktop in [false, true] {
     // even if the pointer mode changes before the release executes.
     v = fresh(); t = UITouch(); begin(v, t); DispatchQueue.main.advance(0.05); end(v, t)
     assert(packets == [Packet(x: 0, y: 0, flags: 2, data: 0)])
-    InputSettings.shared.relative = false; DispatchQueue.main.advance(0.03)
+    InputSettings.shared.relative = false; DispatchQueue.main.advance(0.06)
     assert(packets.last == Packet(x: 0, y: 0, flags: 4, data: 0))
 
     // Two taps inside the pulse interval remain DOWN/UP/DOWN/UP; the
@@ -207,9 +207,9 @@ for desktop in [false, true] {
     v = fresh(); t = UITouch(); begin(v, t); DispatchQueue.main.advance(0.001); end(v, t)
     t = UITouch(); begin(v, t); DispatchQueue.main.advance(0.001); end(v, t)
     assert(packets.map { $0.flags } == [2, 4, 2])
-    DispatchQueue.main.advance(0.024)
+    DispatchQueue.main.advance(0.058)
     assert(packets.map { $0.flags } == [2, 4, 2])
-    DispatchQueue.main.advance(0.002)
+    DispatchQueue.main.advance(0.004)
     assert(packets.map { $0.flags } == [2, 4, 2, 4]); relativeOnly()
 
     // A deliberate stationary hold presses left, supports aiming while held,
@@ -246,7 +246,7 @@ for desktop in [false, true] {
     // Two-finger tap is right-click; two-finger motion is wheel input.
     v = fresh(); t = UITouch(); var second = UITouch(140, 100)
     begin(v, t); begin(v, second, others: [t]); DispatchQueue.main.advance(0.05)
-    end(v, t, others: [second]); end(v, second); DispatchQueue.main.advance(0.03)
+    end(v, t, others: [second]); end(v, second); DispatchQueue.main.advance(0.06)
     assert(packets == [Packet(x: 0, y: 0, flags: 8, data: 0), Packet(x: 0, y: 0, flags: 16, data: 0)])
     relativeOnly()
     v = fresh(); t = UITouch(); second = UITouch(140, 100)
@@ -262,12 +262,12 @@ for desktop in [false, true] {
         second.point.y = 100 + Double(i)
         move(v, t, x: 100, y: 100 + Double(i), others: [second])
     }
-    end(v, t, others: [second]); end(v, second); DispatchQueue.main.advance(0.03)
+    end(v, t, others: [second]); end(v, second); DispatchQueue.main.advance(0.06)
     assert(flagCount(0x800) == 1 && flagCount(8) == 0)
     v = fresh(); t = UITouch(); second = UITouch(140, 100)
     begin(v, t); begin(v, second, others: [t]); second.point.x = 160
     move(v, t, x: 120, y: 100, others: [second])
-    end(v, t, others: [second]); end(v, second); DispatchQueue.main.advance(0.03)
+    end(v, t, others: [second]); end(v, second); DispatchQueue.main.advance(0.06)
     assert(packets.isEmpty)
     v = fresh(); t = UITouch(); second = UITouch(140, 100)
     begin(v, t); begin(v, second, others: [t]); second.point.y = 114
@@ -300,7 +300,7 @@ for desktop in [false, true] {
     assert(packets == [Packet(x: 40, y: 30, flags: 1, data: 0)])
     v = fresh(); t = UITouch(); TouchMouseGate.padOverlay = true
     begin(v, t, others: [control]); DispatchQueue.main.advance(0.05)
-    end(v, t, others: [control]); DispatchQueue.main.advance(0.03)
+    end(v, t, others: [control]); DispatchQueue.main.advance(0.06)
     assert(packets.map { $0.flags } == [2, 4]); relativeOnly()
 
     // The explicit off setting still suppresses Crosshair. A touch that
@@ -331,7 +331,7 @@ TouchMouseGate.padOverlay = true
 begin(v, t); end(v, t); DispatchQueue.main.advance(1)
 assert(packets.isEmpty)   // the auto gate still protects controller-only games
 v = fresh(relative: false); t = UITouch()
-begin(v, t); DispatchQueue.main.advance(0.05); end(v, t); DispatchQueue.main.advance(0.03)
+begin(v, t); DispatchQueue.main.advance(0.05); end(v, t); DispatchQueue.main.advance(0.06)
 assert(packets.count == 2 && packets.allSatisfy { $0.kind == "touch" && $0.x == 100 && $0.y == 100 })
 setenv("MADEIRA_DESKTOP", "1", 1)
 v = fresh(relative: false); t = UITouch(); begin(v, t); move(v, t, x: 80, y: 90)
