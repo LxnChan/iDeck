@@ -49,6 +49,7 @@ HOST_CHECKS = [
     ('input', 'tests/host/check-mouse-buttons.py', ()),
     ('input', 'tests/host/check-input-queue.py', ()),
     ('policy', 'tests/host/check-media-d3d-probe.py', ()),
+    ('policy', 'tests/host/check-aac-transform.py', ()),
     ('input', 'tests/host/check-crosshair-input.py', ()),
     ('input', 'tests/host/check-game-surface-routing.py', ()),
     ('input', 'tests/host/check-touch-gamepad.py', ()),
