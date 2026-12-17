@@ -56,7 +56,8 @@ typedef void *HWND;
 #define MOUSEEVENTF_ABSOLUTE 0x8000
 static _Atomic(uintptr_t) g_restore_foreground;
 static int winios_drv_foreground_if_owner(HWND hwnd) { (void)hwnd; return 0; }
-static double CACurrentMediaTime(void) { return 0; }
+static _Atomic double test_now_s = 1.0;
+static double CACurrentMediaTime(void) { return atomic_load_explicit(&test_now_s, memory_order_relaxed); }
 static void winios_dump_window_tree(void) {}
 BOOL winios_pProcessEvents(DWORD mask);
 
@@ -102,8 +103,10 @@ static void winios_drv_post_key(unsigned short vk, unsigned int flags)
 static void *poll(void *unused)
 {
     (void)unused;
-    /* One poll delivers at most one button edge; keep polling like a frame loop. */
-    while (winios_pProcessEvents(0));
+    while (winios_pProcessEvents(0)) {
+        double t = atomic_load_explicit(&test_now_s, memory_order_relaxed);
+        atomic_store_explicit(&test_now_s, t + 0.030, memory_order_relaxed);
+    }
     return NULL;
 }
 
@@ -162,12 +165,15 @@ int main(void)
     pause_first = 0;
     recursive_poll = 1;
     enqueue(1); enqueue(2); enqueue(3);
-    while (winios_pProcessEvents(0));
+    while (winios_pProcessEvents(0)) {
+        double t = atomic_load_explicit(&test_now_s, memory_order_relaxed);
+        atomic_store_explicit(&test_now_s, t + 0.030, memory_order_relaxed);
+    }
     verify(3);
 
-    /* A press and its release never share a poll, and a pointer move never
-     * shares one with the press that follows it: a program that samples its
-     * input once per frame must see the button held and the pointer hovering. */
+    /* A press and its release never share a poll or the same <25 ms frame
+     * pump burst, and a pointer move never shares one with the press that
+     * follows it. */
     delivered_count = 0;
     winios_q_push_ev(WINIOS_EV_MOUSE, 5, 6, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
     winios_q_push_ev(WINIOS_EV_MOUSE, 5, 6, MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE, 0);
@@ -176,6 +182,11 @@ int main(void)
     assert(delivered[0].flags == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE));
     assert(winios_pProcessEvents(0) && delivered_count == 2);
     assert(delivered[1].flags == (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE));
+    /* Same-frame second PeekMessage poll (<25 ms) must NOT drain LEFTUP. */
+    assert(!winios_pProcessEvents(0) && delivered_count == 2);
+    atomic_store_explicit(&test_now_s,
+                          atomic_load_explicit(&test_now_s, memory_order_relaxed) + 0.030,
+                          memory_order_relaxed);
     assert(winios_pProcessEvents(0) && delivered_count == 3);
     assert(delivered[2].flags == MOUSEEVENTF_LEFTUP);
     assert(!winios_pProcessEvents(0));

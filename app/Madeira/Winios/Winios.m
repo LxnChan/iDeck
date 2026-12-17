@@ -922,6 +922,7 @@ BOOL winios_pProcessEvents(DWORD mask) {
             winios_dump_window_tree();
         }
     }
+    static double last_btn_down_t;
     BOOL drained = FALSE;
     for (;;) {
         winios_input_event_t e;
@@ -931,6 +932,19 @@ BOOL winios_pProcessEvents(DWORD mask) {
             break;
         }
         e = g_input_q.buf[g_input_q.tail];
+        /* A button release drained inside the same frame's message-pump burst
+         * as its press leaves the button up before the game's frame tick runs.
+         * Hold a pending release for at least 25 ms of Wine-side time after
+         * the press was delivered so frame-polled input sees it held. */
+        if (e.type == WINIOS_EV_MOUSE &&
+            (e.flags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | 0x0040))) {
+            double now = CACurrentMediaTime();
+            if (last_btn_down_t > 0.0 && now >= last_btn_down_t &&
+                now - last_btn_down_t < 0.025) {
+                pthread_mutex_unlock(&g_input_q.lock);
+                break;
+            }
+        }
         g_input_q.tail = (g_input_q.tail + 1) % WINIOS_RING_SIZE;
         pthread_mutex_unlock(&g_input_q.lock);
 
@@ -943,6 +957,10 @@ BOOL winios_pProcessEvents(DWORD mask) {
         else
             winios_drv_post_mouse(e.x, e.y, e.flags, e.data, NULL);
         drained = TRUE;
+        if (e.type == WINIOS_EV_MOUSE &&
+            (e.flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | 0x0020))) {
+            last_btn_down_t = CACurrentMediaTime();
+        }
         /* A program samples its input once per frame. A press and its release
          * (or a pointer move and the press that follows it) delivered by one
          * poll land in the same frame, and the program never sees the button

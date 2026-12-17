@@ -454,7 +454,7 @@ final class MetalBackedView: UIView {
         let (x, y) = mapPoint(p)
         let upFlags = up | F_ABS | F_MOVE
         winios_pointer(x, y, down | F_ABS | F_MOVE, 0)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.060) {
             winios_pointer(x, y, upFlags, 0)
         }
     }
@@ -536,7 +536,7 @@ final class MetalBackedView: UIView {
         case 1:
             let (x, y) = mapPoint(mid)
             winios_post_touch_down(x, y)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.060) {
                 winios_post_touch_up(x, y)
             }
         case 2: tmAbsoluteClick(down: F_RDOWN, up: F_RUP, at: mid)
@@ -632,7 +632,7 @@ final class MetalBackedView: UIView {
         let generation = pointerClickGeneration
         pointerClicks[up] = generation
         postPointer(down)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.060) { [weak self] in
             guard let self, self.pointerClicks[up] == generation else { return }
             self.pointerClicks.removeValue(forKey: up)
             // A mode change before this release must not warp the cursor.
@@ -851,7 +851,7 @@ final class MetalBackedView: UIView {
                 // Tap detected within slop: lock coordinates to directTouchStartGuest and ensure 25ms delay
                 let (startX, startY) = directTouchStartGuest
                 let elapsed = now - directTouchStartTime
-                let delay = max(0.025 - elapsed, 0.0)
+                let delay = max(0.060 - elapsed, 0.0)
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                     winios_post_touch_up(startX, startY)
                 }
