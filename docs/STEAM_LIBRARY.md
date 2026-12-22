@@ -92,12 +92,48 @@ install folder) instead of the fixed one other launches get. Play needs the
 game installed, no update running, and a program; no client components or
 sign-in.
 
-**Repair installed files** runs the download again for the current build: the
-downloader checks every chunk already on disk against its SHA-1 and fetches
-only what is missing or differs. **Update**, **Repair** and **Uninstall** are
+**Repair installed files** runs the download again for the current build with
+full verification enabled: the downloader checks every selected depot and every
+chunk already on disk against its SHA-1 and fetches only what is missing or
+differs. **Update**, **Check for updates**, **Repair** and **Uninstall** are
 offered for games in Madeira's own library folder; games Steam's client
 installed in another library folder are shown and played, but Madeira does not
-modify them. **Uninstall** also removes the game's library entry.
+modify them. **Uninstall** also removes the game's library entry and cached
+manifest snapshots.
+
+**Update detection and differential downloads.** Installed, managed Steam games
+are checked automatically on appear and foreground return (with a 15-minute
+cooldown) and on demand via pull-to-refresh, **Check for updates** on a game's
+details page, or **Settings › Steam › Check for game updates**. Checks batch
+product-info requests and resolve shared `depotfromapp` owner manifests, then
+compare each recorded depot manifest GID (and the owner app's recorded manifest
+GID for shared depots) against Steam's latest selection — catching silent depot
+updates, shared-depot updates, newly added required depots, and build
+rollbacks while avoiding false update badges for metadata-only build bumps.
+When an update is available, the game's details page calculates a delta preview
+(compressed download size vs. full install size, percent reused, updated/new/
+removed file counts, and unchanged depots) and the Steam section shows an
+**Update available** banner with **Update all**.
+
+After each install or update completes, iDeck stores a compact, public-hash-only
+manifest snapshot per depot in Application Support (`SteamManifestCache/<appid>`)
+without adding extra files to `steamapps/depotcache`, and prunes superseded
+snapshots. Subsequent updates:
+
+- skip unchanged depots completely (no manifest download or disk re-hashing);
+- keep in-place chunks whose SHA-1 already matches on disk;
+- reuse relocated chunks (offset shifts inside a file, or renamed/moved files)
+  from the previous build by staging into `steamapps/downloading/<appid>/stage`,
+  verifying SHA-1 on read, fetching only missing or damaged chunks, and
+  atomically replacing target files once complete (falling back to direct
+  downloads when disk space cannot cover staging);
+- track real network bytes separately from reused bytes for accurate progress,
+  speed, and ETA;
+- remove obsolete files dropped by the new manifest only after the updated
+  install record is written (when all depot manifests are known), leaving
+  untracked user files untouched;
+- preserve `CheckGuid` entries and unchanged depot records in
+  `appmanifest_<appid>.acf`.
 
 **A game that is not installed** opens its download sheet: artwork, playtime,
 **Install** (or **Resume download**), **Pause**, **Resume**, **Try again**,
@@ -277,7 +313,7 @@ result codes, never payloads or credentials).
 
 ## Logs
 
-`[steam-library]`, `[steam-depot]`, `[steam-repair]`, `[steam-cdn]`,
+`[steam-library]`, `[steam-depot]`, `[steam-update]`, `[steam-repair]`, `[steam-cdn]`,
 `[steam-shared]`, `[steam-shared-record]`, `[steam-record]`, `[steam-playtime]`,
 `[steam-account]`, `[steam-games]`, `[steam-start]` (Start with: the mode,
 where the program came from, how many launch entries and programs) and
@@ -465,8 +501,9 @@ Madeira Dock or as The game).
 - No Steam Cloud, no achievements, no workshop content, no DLC installation,
   no branch (beta) selection, no language selection: English, the public
   branch.
-- A file that a newer build no longer contains is not deleted by an update
-  (the install keeps it); **Uninstall** removes the whole folder.
+- A file that a newer build no longer contains is removed automatically only
+  when manifest snapshots exist for every changed and unchanged depot of that
+  install; otherwise the install keeps it until **Uninstall** removes the folder.
 - Only the account's licenses are read; family sharing and free-on-demand
   licenses are whatever Steam's license list contains.
 - Games installed by Valve's client in another library folder are listed and

@@ -38,6 +38,7 @@ HOST_CHECKS = [
     ('policy', 'tests/host/check-network-session-lifetime.py', ('--require-swift',)),
     ('policy', 'tests/host/check-steam-artwork.py', ('--require-swift',)),
     ('policy', 'tests/host/check-steam-games.py', ()),
+    ('policy', 'tests/host/check-steam-updates.py', ('--require-swift',)),
     ('policy', 'tests/host/check-dock-contract.py', ()),
     ('policy', 'tests/host/check-syscall-bus-recovery.py', ('--require-native',)),
     ('policy', 'tests/host/check-dock-start-screen.py', ()),

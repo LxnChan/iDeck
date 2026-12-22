@@ -131,6 +131,353 @@ enum SteamInstallRecovery {
     }
 }
 
+/// Parsed contents of an installed app's `appmanifest_<appid>.acf`, including
+/// recorded depot manifests, shared depot owner records, and `CheckGuid` entries.
+struct SteamInstallRecord: Equatable, Sendable {
+    let appID: Int
+    let buildID: Int?
+    let sizeOnDisk: Int64?
+    let stateFlags: UInt32
+    let installDir: String?
+    let installedDepots: [UInt32: UInt64]
+    let installedDepotSizes: [UInt32: Int64]
+    let sharedDepots: [UInt32: Int]
+    let ownerManifests: [UInt32: UInt64]
+    let ownerSizes: [UInt32: Int64]
+    let customExecutables: [String]
+
+    var hasRecordedDepots: Bool { !installedDepots.isEmpty || !sharedDepots.isEmpty }
+    var isFullyInstalled: Bool { stateFlags & 4 != 0 }
+
+    func manifestGID(for depotID: UInt32) -> UInt64? {
+        installedDepots[depotID] ?? ownerManifests[depotID]
+    }
+
+    func depotSize(for depotID: UInt32) -> Int64? {
+        installedDepotSizes[depotID] ?? ownerSizes[depotID]
+    }
+}
+
+/// Summary of the difference between an installed build and a target Steam build.
+struct SteamDeltaPlanSummary: Equatable, Sendable {
+    var unchangedDepots: Int
+    var changedDepots: Int
+    var updatedFiles: Int
+    var addedFiles: Int
+    var removedFiles: Int
+    var unchangedFiles: Int
+    var totalChunks: Int
+    var reusedInPlaceChunks: Int
+    var relocatedChunks: Int
+    var downloadChunks: Int
+    var fullInstallBytes: UInt64
+    var downloadCompressedBytes: UInt64
+    var downloadUncompressedBytes: UInt64
+    var reusedBytes: UInt64
+    var stagingBytesRequired: UInt64
+    var exactFromManifest: Bool
+
+    var reusedFraction: Double {
+        let total = reusedBytes.addingReportingOverflow(downloadUncompressedBytes)
+        let denom = total.overflow ? UInt64.max : total.partialValue
+        return denom > 0 ? min(1, Double(reusedBytes) / Double(denom)) : 0
+    }
+}
+
+/// Result of checking one installed Steam game for updates.
+struct SteamUpdateStatus: Equatable, Sendable {
+    enum Reason: String, Equatable, Sendable {
+        case buildChanged
+        case depotChanged
+        case missingDepot
+    }
+
+    var appID: Int
+    var installedBuild: Int?
+    var availableBuild: Int?
+    var changedDepots: [UInt32] = []
+    var unchangedDepots: [UInt32] = []
+    var reasons: [Reason] = []
+    var checkedAt: Date
+    var deltaPlan: SteamDeltaPlanSummary?
+
+    var hasUpdate: Bool { !reasons.isEmpty }
+}
+
+/// Pure comparison logic between a local `appmanifest_<appid>.acf` record and
+/// the latest selected depot list from Steam PICS.
+enum SteamUpdateDetector {
+    nonisolated static func compare(record: SteamInstallRecord,
+                                    availableBuild: Int?,
+                                    targetDepots: [(depotID: UInt32, manifestGID: UInt64)],
+                                    checkedAt: Date = Date()) -> SteamUpdateStatus {
+        var changed: [UInt32] = []
+        var unchanged: [UInt32] = []
+        var reasons: [SteamUpdateStatus.Reason] = []
+        let installedBuild = record.buildID
+        let normalizedAvailable = (availableBuild ?? 0) > 0 ? availableBuild : nil
+
+        if record.hasRecordedDepots, !targetDepots.isEmpty {
+            var sawDepotChange = false
+            var sawMissingDepot = false
+            for depot in targetDepots.sorted(by: { $0.depotID < $1.depotID }) {
+                if let installedGID = record.manifestGID(for: depot.depotID) {
+                    if installedGID == depot.manifestGID {
+                        unchanged.append(depot.depotID)
+                    } else {
+                        changed.append(depot.depotID)
+                        sawDepotChange = true
+                    }
+                } else {
+                    changed.append(depot.depotID)
+                    sawMissingDepot = true
+                }
+            }
+            if sawDepotChange { reasons.append(.depotChanged) }
+            if sawMissingDepot { reasons.append(.missingDepot) }
+            if !reasons.isEmpty, let installedBuild, let normalizedAvailable,
+               installedBuild > 0, normalizedAvailable != installedBuild {
+                reasons.insert(.buildChanged, at: 0)
+            }
+        } else {
+            if let installedBuild, let normalizedAvailable,
+               installedBuild > 0, normalizedAvailable > installedBuild {
+                reasons.append(.buildChanged)
+                changed = targetDepots.map(\.depotID).sorted()
+            } else {
+                unchanged = targetDepots.map(\.depotID).sorted()
+            }
+        }
+
+        return SteamUpdateStatus(appID: record.appID,
+                                 installedBuild: installedBuild,
+                                 availableBuild: normalizedAvailable,
+                                 changedDepots: changed,
+                                 unchangedDepots: unchanged,
+                                 reasons: reasons,
+                                 checkedAt: checkedAt,
+                                 deltaPlan: nil)
+    }
+}
+
+/// Compact internal snapshot of one parsed depot manifest. Stores only public
+/// paths, sizes, flags, and chunk hashes — never depot keys or account credentials.
+struct SteamManifestSnapshot: Equatable, Sendable {
+    struct Chunk: Equatable, Sendable {
+        var sha: Data
+        var crc: UInt32
+        var offset: UInt64
+        var compressedSize: UInt32
+        var uncompressedSize: UInt32
+    }
+
+    struct File: Equatable, Sendable {
+        var filename: String
+        var size: UInt64
+        var flags: UInt32
+        var chunks: [Chunk]
+        var isDirectory: Bool { flags & 0x40 != 0 }
+    }
+
+    var depotID: UInt32
+    var manifestGID: UInt64
+    var totalUncompressedSize: UInt64
+    var totalCompressedSize: UInt64
+    var files: [File]
+
+    private static let magic = Data("IDMC0001".utf8)
+    static let maxSnapshotBytes = 64 << 20
+    private static let maxFiles = 500_000
+    private static let maxChunks = 5_000_000
+    private static let maxPathBytes = 4096
+    private static let maxChunkLength: UInt32 = 32 << 20
+
+    nonisolated static func fileName(depotID: UInt32, manifestGID: UInt64) -> String {
+        "\(depotID)_\(manifestGID).snap"
+    }
+
+    nonisolated static func fileURL(in cacheDir: URL, depotID: UInt32, manifestGID: UInt64) -> URL {
+        cacheDir.appendingPathComponent(fileName(depotID: depotID, manifestGID: manifestGID))
+    }
+
+    nonisolated func encode() throws -> Data {
+        guard files.count <= Self.maxFiles else {
+            throw SteamFileError.invalid("Manifest snapshot has too many files.")
+        }
+        var data = Data()
+        data.append(Self.magic)
+        appendUInt32(depotID, to: &data)
+        appendUInt64(manifestGID, to: &data)
+        appendUInt32(UInt32(files.count), to: &data)
+        appendUInt64(totalUncompressedSize, to: &data)
+        appendUInt64(totalCompressedSize, to: &data)
+        var totalChunks = 0
+        for file in files {
+            let path = Data(file.filename.utf8)
+            guard path.count <= Int(UInt16.max), path.count <= Self.maxPathBytes else {
+                throw SteamFileError.invalid("Manifest snapshot path is too long.")
+            }
+            guard file.chunks.count <= Self.maxChunks - totalChunks else {
+                throw SteamFileError.invalid("Manifest snapshot has too many chunks.")
+            }
+            totalChunks += file.chunks.count
+            appendUInt16(UInt16(path.count), to: &data)
+            data.append(path)
+            appendUInt64(file.size, to: &data)
+            appendUInt32(file.flags, to: &data)
+            appendUInt32(UInt32(file.chunks.count), to: &data)
+            for chunk in file.chunks {
+                guard chunk.sha.count == 20, chunk.uncompressedSize <= Self.maxChunkLength,
+                      chunk.offset <= file.size, UInt64(chunk.uncompressedSize) <= file.size - chunk.offset else {
+                    throw SteamFileError.invalid("Manifest snapshot chunk is invalid.")
+                }
+                data.append(chunk.sha)
+                appendUInt32(chunk.crc, to: &data)
+                appendUInt64(chunk.offset, to: &data)
+                appendUInt32(chunk.compressedSize, to: &data)
+                appendUInt32(chunk.uncompressedSize, to: &data)
+            }
+            if data.count > Self.maxSnapshotBytes {
+                throw SteamFileError.invalid("Manifest snapshot is too large.")
+            }
+        }
+        return data
+    }
+
+    nonisolated static func decode(_ data: Data, expectedDepotID: UInt32? = nil,
+                                   expectedManifestGID: UInt64? = nil) throws -> SteamManifestSnapshot {
+        guard data.count >= 40, data.count <= maxSnapshotBytes else {
+            throw SteamFileError.invalid("Manifest snapshot size is invalid.")
+        }
+        let bytes = Array(data)
+        guard Data(bytes[0..<8]) == magic else {
+            throw SteamFileError.invalid("Manifest snapshot format is invalid.")
+        }
+        var cursor = 8
+        func need(_ count: Int) throws {
+            guard count >= 0, count <= bytes.count - cursor else {
+                throw SteamFileError.invalid("Manifest snapshot is truncated.")
+            }
+        }
+        func readU16() throws -> UInt16 {
+            try need(2)
+            let value = UInt16(bytes[cursor]) | (UInt16(bytes[cursor + 1]) << 8)
+            cursor += 2
+            return value
+        }
+        func readU32() throws -> UInt32 {
+            try need(4)
+            var value: UInt32 = 0
+            for i in 0..<4 { value |= UInt32(bytes[cursor + i]) << (i * 8) }
+            cursor += 4
+            return value
+        }
+        func readU64() throws -> UInt64 {
+            try need(8)
+            var value: UInt64 = 0
+            for i in 0..<8 { value |= UInt64(bytes[cursor + i]) << (i * 8) }
+            cursor += 8
+            return value
+        }
+        let depotID = try readU32()
+        let manifestGID = try readU64()
+        let fileCount = Int(try readU32())
+        let totalUncompressed = try readU64()
+        let totalCompressed = try readU64()
+        if let expectedDepotID, depotID != expectedDepotID {
+            throw SteamFileError.invalid("Manifest snapshot depot mismatch.")
+        }
+        if let expectedManifestGID, manifestGID != expectedManifestGID {
+            throw SteamFileError.invalid("Manifest snapshot version mismatch.")
+        }
+        guard fileCount <= maxFiles else {
+            throw SteamFileError.invalid("Manifest snapshot has too many files.")
+        }
+        var files: [File] = []
+        files.reserveCapacity(min(fileCount, 4096))
+        var totalChunks = 0
+        for _ in 0..<fileCount {
+            let pathLen = Int(try readU16())
+            guard pathLen > 0, pathLen <= maxPathBytes else {
+                throw SteamFileError.invalid("Manifest snapshot path length is invalid.")
+            }
+            try need(pathLen)
+            guard let filename = String(bytes: bytes[cursor..<(cursor + pathLen)], encoding: .utf8) else {
+                throw SteamFileError.invalid("Manifest snapshot path is not UTF-8.")
+            }
+            cursor += pathLen
+            let size = try readU64()
+            let flags = try readU32()
+            let chunkCount = Int(try readU32())
+            guard chunkCount <= maxChunks - totalChunks else {
+                throw SteamFileError.invalid("Manifest snapshot has too many chunks.")
+            }
+            totalChunks += chunkCount
+            var chunks: [Chunk] = []
+            chunks.reserveCapacity(min(chunkCount, 1024))
+            for _ in 0..<chunkCount {
+                try need(40)
+                let sha = Data(bytes[cursor..<(cursor + 20)])
+                cursor += 20
+                let crc = try readU32()
+                let offset = try readU64()
+                let compressedSize = try readU32()
+                let uncompressedSize = try readU32()
+                guard uncompressedSize <= maxChunkLength,
+                      offset <= size, UInt64(uncompressedSize) <= size - offset else {
+                    throw SteamFileError.invalid("Manifest snapshot chunk bounds are invalid.")
+                }
+                chunks.append(Chunk(sha: sha, crc: crc, offset: offset,
+                                    compressedSize: compressedSize, uncompressedSize: uncompressedSize))
+            }
+            files.append(File(filename: filename, size: size, flags: flags, chunks: chunks))
+        }
+        guard cursor == bytes.count else {
+            throw SteamFileError.invalid("Manifest snapshot has unexpected trailing data.")
+        }
+        return SteamManifestSnapshot(depotID: depotID, manifestGID: manifestGID,
+                                     totalUncompressedSize: totalUncompressed,
+                                     totalCompressedSize: totalCompressed, files: files)
+    }
+
+    nonisolated func save(to cacheDir: URL) throws {
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let url = Self.fileURL(in: cacheDir, depotID: depotID, manifestGID: manifestGID)
+        let payload = try encode()
+        try payload.write(to: url, options: .atomic)
+    }
+
+    nonisolated static func load(from cacheDir: URL, depotID: UInt32, manifestGID: UInt64) -> SteamManifestSnapshot? {
+        let url = fileURL(in: cacheDir, depotID: depotID, manifestGID: manifestGID)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType != .typeSymbolicLink,
+              let size = (attrs[.size] as? NSNumber)?.intValue, size > 0, size <= maxSnapshotBytes,
+              let data = try? Data(contentsOf: url) else { return nil }
+        return try? decode(data, expectedDepotID: depotID, expectedManifestGID: manifestGID)
+    }
+
+    nonisolated static func prune(cacheDir: URL, keeping names: Set<String>) {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: cacheDir.path) else { return }
+        for name in entries where name.hasSuffix(".snap") && !names.contains(name) {
+            try? fm.removeItem(at: cacheDir.appendingPathComponent(name))
+        }
+    }
+
+    nonisolated private func appendUInt16(_ value: UInt16, to data: inout Data) {
+        data.append(UInt8(truncatingIfNeeded: value))
+        data.append(UInt8(truncatingIfNeeded: value >> 8))
+    }
+
+    nonisolated private func appendUInt32(_ value: UInt32, to data: inout Data) {
+        for i in 0..<4 { data.append(UInt8(truncatingIfNeeded: value >> (i * 8))) }
+    }
+
+    nonisolated private func appendUInt64(_ value: UInt64, to data: inout Data) {
+        for i in 0..<8 { data.append(UInt8(truncatingIfNeeded: value >> (i * 8))) }
+    }
+}
+
 enum SteamInstallFiles {
     /// A manifest path may be safe while an existing directory or file at that
     /// path is a link. Refuse those links before modifying an installation.
@@ -163,6 +510,65 @@ enum SteamInstallFiles {
         guard let state = record(appID: appID, steamApps: steamApps),
               let size = state["SizeOnDisk"]?.string.flatMap({ Int64($0) }), size > 0 else { return nil }
         return size
+    }
+
+    /// Full parsed install record, including recorded depot manifest GIDs and
+    /// owner records for shared depots.
+    nonisolated static func installRecord(appID: Int, steamApps: URL) -> SteamInstallRecord? {
+        guard let state = record(appID: appID, steamApps: steamApps) else { return nil }
+        let build = state["buildid"]?.string.flatMap { Int($0) }
+        let size = state["SizeOnDisk"]?.string.flatMap { Int64($0) }.flatMap { $0 > 0 ? $0 : nil }
+        let flags = state["StateFlags"]?.string.flatMap { UInt32($0) } ?? 0
+        let installDir = state["installdir"]?.string
+        var installedDepots: [UInt32: UInt64] = [:]
+        var installedSizes: [UInt32: Int64] = [:]
+        for (key, value) in (state["InstalledDepots"]?.fields ?? [:]).prefix(256) {
+            guard let depotID = UInt32(key), depotID > 0 else { continue }
+            if let gid = value["manifest"]?.string.flatMap({ UInt64($0) }) {
+                installedDepots[depotID] = gid
+            }
+            if let bytes = value["size"]?.string.flatMap({ Int64($0) }), bytes >= 0 {
+                installedSizes[depotID] = bytes
+            }
+        }
+        var sharedDepots: [UInt32: Int] = [:]
+        var ownerManifests: [UInt32: UInt64] = [:]
+        var ownerSizes: [UInt32: Int64] = [:]
+        var ownerCache: [Int: SteamValue?] = [:]
+        for (key, ownerValue) in (state["SharedDepots"]?.fields ?? [:]).sorted(by: { $0.key < $1.key }).prefix(64) {
+            guard let depotID = UInt32(key), depotID > 0,
+                  let ownerID = ownerValue.string.flatMap({ Int($0) }), ownerID > 0, ownerID != appID else { continue }
+            sharedDepots[depotID] = ownerID
+            let ownerState: SteamValue?
+            if let cached = ownerCache[ownerID] {
+                ownerState = cached
+            } else {
+                let loaded = record(appID: ownerID, steamApps: steamApps)
+                ownerCache[ownerID] = loaded
+                ownerState = loaded
+            }
+            if let depotEntry = ownerState?["InstalledDepots"]?[key] {
+                if let gid = depotEntry["manifest"]?.string.flatMap({ UInt64($0) }) {
+                    ownerManifests[depotID] = gid
+                }
+                if let bytes = depotEntry["size"]?.string.flatMap({ Int64($0) }), bytes >= 0 {
+                    ownerSizes[depotID] = bytes
+                }
+            }
+        }
+        let customExecutables = (state["CheckGuid"]?.fields ?? [:])
+            .compactMap { entry -> (Int, String)? in
+                guard let idx = Int(entry.key), let value = entry.value.string, !value.isEmpty else { return nil }
+                return (idx, value)
+            }
+            .sorted { $0.0 < $1.0 }
+            .prefix(256)
+            .map(\.1)
+        return SteamInstallRecord(appID: appID, buildID: build, sizeOnDisk: size, stateFlags: flags,
+                                  installDir: installDir, installedDepots: installedDepots,
+                                  installedDepotSizes: installedSizes, sharedDepots: sharedDepots,
+                                  ownerManifests: ownerManifests, ownerSizes: ownerSizes,
+                                  customExecutables: customExecutables)
     }
 
     /// Removes an app's install: its folder under `common`, its record, its

@@ -99,6 +99,45 @@ class SteamLibraryFetcher {
         try Task.checkCancellation()
         var owners: [UInt32: SteamAppInfo] = [appID: app]
         var visited: Set<UInt32> = [appID], references = Set<String>()
+        try await resolveSharedMetadata(for: &app, owners: &owners, visited: &visited, references: &references, strict: true)
+        return app
+    }
+
+    /// Batch variant for checking updates across multiple installed games with
+    /// minimal PICS round trips, sharing fetched owner metadata across apps.
+    func fetchInstallInfos(appIDs: [UInt32]) async throws -> [UInt32: SteamAppInfo] {
+        try Task.checkCancellation()
+        let unique = Array(Set(appIDs.filter { $0 > 0 })).sorted()
+        guard !unique.isEmpty else { return [:] }
+        try await session.ensureConnected()
+        let tokens = try await fetchPICSAccessTokens(appIDs: unique)
+        let fetched = try await fetchAppInfo(appIDs: unique, tokens: tokens)
+        var owners: [UInt32: SteamAppInfo] = [:]
+        var result: [UInt32: SteamAppInfo] = [:]
+        for info in fetched { owners[info.appID] = info }
+        var visited = Set(owners.keys)
+        var references = Set<String>()
+        for info in fetched {
+            try Task.checkCancellation()
+            var app = info
+            do {
+                try await resolveSharedMetadata(for: &app, owners: &owners, visited: &visited, references: &references, strict: false)
+                result[app.appID] = app
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                SteamLog.event("[steam-update] shared-skipped app=\(app.appID)")
+            }
+        }
+        return result
+    }
+
+    private func resolveSharedMetadata(for app: inout SteamAppInfo,
+                                       owners: inout [UInt32: SteamAppInfo],
+                                       visited: inout Set<UInt32>,
+                                       references: inout Set<String>,
+                                       strict: Bool) async throws {
+        let appID = app.appID
         func eligible(_ d: SteamAppInfo.DepotInfo) -> Bool {
             !d.isSharedInstall && d.dlcAppID == nil && d.supports(os: "windows") &&
                 !d.lowViolence && (d.language.isEmpty || d.language.lowercased() == "english")
@@ -110,7 +149,7 @@ class SteamLibraryFetcher {
             if !references.insert("\(id):\(depotID)").inserted { continue }
             guard references.count <= 1024 else { throw SteamFileError.invalid("Too many shared content references.") }
             if visited.insert(id).inserted {
-                guard visited.count <= 32 else { throw SteamFileError.invalid("Too many shared content dependencies.") }
+                guard visited.count <= 64 else { throw SteamFileError.invalid("Too many shared content dependencies.") }
                 owners[id] = try await fetchAppInfo(appID: id)
             }
             if let source = owners[id]?.depots.first(where: { $0.depotID == depotID }),
@@ -131,8 +170,10 @@ class SteamLibraryFetcher {
         }
         let resolved = app.inheritDepots(from: owners)
         let missing = app.depots.filter { eligible($0) && $0.fromApp != nil && $0.publicManifestID == nil }
-        SteamLog.event("[steam-shared] app=\(appID) owners=\(visited.count - 1) resolved=\(resolved) missing=\(missing.count)")
-        guard missing.isEmpty else { throw SteamFileError.invalid("Steam did not provide required shared content metadata. Refresh and retry the download.") }
+        SteamLog.event("[steam-shared] app=\(appID) owners=\(max(0, visited.count - 1)) resolved=\(resolved) missing=\(missing.count)")
+        guard missing.isEmpty else {
+            throw SteamFileError.invalid("Steam did not provide required shared content metadata. Refresh and retry the download.")
+        }
         // The direct owner of each selected shared depot, for its install
         // record. Metadata only; Valve still decides access and launch readiness.
         for id in Set(app.installDepots().compactMap(\.fromApp)).subtracting([appID]).sorted() {
@@ -145,7 +186,6 @@ class SteamLibraryFetcher {
                 app.sharedOwners[id] = .init(name: owner.name, installDir: owner.installDir, buildID: owner.buildID)
             }
         }
-        return app
     }
 
     // MARK: - License List

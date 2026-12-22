@@ -31,6 +31,8 @@ struct SteamOwnedGame: Codable, Identifiable, Hashable, Sendable {
     var name: String
     var installDir: String
     var buildID: Int
+    /// Selected Windows depot manifest GIDs (`depotID -> gid`) from PICS; nil in older caches.
+    var depotManifests: [String: String]? = nil
     /// Store artwork names from PICS (see SteamArtwork); nil in older caches.
     var libraryCapsule: String?
     var libraryHero: String?
@@ -45,9 +47,25 @@ struct SteamOwnedGame: Codable, Identifiable, Hashable, Sendable {
         name = info.name
         installDir = info.installDir
         buildID = Int(info.buildID)
+        var manifests: [String: String] = [:]
+        for depot in info.installDepots() {
+            if let gid = depot.publicManifestID {
+                manifests[String(depot.depotID)] = String(gid)
+            }
+        }
+        depotManifests = manifests.isEmpty ? nil : manifests
         libraryCapsule = info.libraryCapsule; libraryHero = info.libraryHero; headerImage = info.headerImage
         parentID = info.parentID.map(Int.init)
         launches = info.launches
+    }
+
+    func depotManifestMap() -> [UInt32: UInt64]? {
+        guard let depotManifests, !depotManifests.isEmpty else { return nil }
+        var map: [UInt32: UInt64] = [:]
+        for (k, v) in depotManifests {
+            if let depotID = UInt32(k), let gid = UInt64(v) { map[depotID] = gid }
+        }
+        return map.isEmpty ? nil : map
     }
 
     var folderName: String { SteamInstallFiles.safeFolderName(installDir.isEmpty ? "app_\(id)" : installDir) }
@@ -201,6 +219,14 @@ final class SteamOwnedLibrary: ObservableObject {
     @Published private(set) var libraryUpdated: Date?
     /// Steam's playtime and last played, by App ID.
     @Published private(set) var playtime: [Int: SteamPlaytime] = [:]
+    /// Targeted update-check results for installed, managed Steam games.
+    @Published private(set) var updateStatuses: [Int: SteamUpdateStatus] = [:]
+    @Published private(set) var checkingUpdates = false
+    @Published private(set) var updatesCheckedAt: Date?
+    @Published private(set) var updateCheckError: String?
+    @Published private(set) var previewingUpdate: Set<Int> = []
+    @Published private(set) var updatePreviewErrors: [Int: String] = [:]
+    private var repairRequests = Set<Int>()
     @Published var error: String?
 
     struct Download: Equatable {
@@ -329,6 +355,9 @@ final class SteamOwnedLibrary: ObservableObject {
     private static func recoveryURL(_ appID: Int) -> URL {
         supportFolder.appendingPathComponent("Download Recovery/\(appID).plist")
     }
+    private static func manifestCacheURL(_ appID: Int) -> URL {
+        supportFolder.appendingPathComponent("SteamManifestCache/\(appID)", isDirectory: true)
+    }
     private func checkRecoveredDownload(_ appID: Int, library: String) {
         guard recoveryTasks[appID] == nil else { return }
         recoveryChecked.insert(appID)
@@ -452,6 +481,12 @@ final class SteamOwnedLibrary: ObservableObject {
 
     private func clearCaches() {
         cachedAccount = nil
+        updateStatuses = [:]
+        updatesCheckedAt = nil
+        updateCheckError = nil
+        updatePreviewErrors = [:]
+        previewingUpdate = []
+        repairRequests = []
         DockOffline.clear()   // the offline notes belonged to that account
         try? FileManager.default.removeItem(at: Self.cacheURL)
         try? FileManager.default.removeItem(at: Self.playtimeURL)
@@ -1264,12 +1299,163 @@ final class SteamOwnedLibrary: ObservableObject {
         SteamLog.event("[steam-depot] resumed after the background count=\(ids.count)")
     }
 
-    // MARK: Downloads
+    // MARK: Downloads and Updates
 
-    /// Whether Steam lists a newer build than the installed record.
+    private static let updateCheckCooldown: TimeInterval = 15 * 60
+
+    var canCheckForUpdates: Bool { Self.enabled && signedIn && !inSession && !checkingUpdates }
+
+    /// Managed, installed games with a detected update that are not already active or queued.
+    var availableUpdates: [Int] {
+        SteamGamesModel.shared.games
+            .filter { $0.installed && SteamInstallPaths.isManaged(library: $0.library) }
+            .filter { game in
+                guard downloads[game.id]?.state != .active, downloads[game.id]?.state != .queued else { return false }
+                let installedBuild = SteamGamesModel.shared.builds[game.id]
+                return updateAvailable(appID: game.id, installedBuild: installedBuild)
+            }
+            .map(\.id)
+            .sorted()
+    }
+
+    /// Whether Steam lists a newer build or changed depot manifest than the installed record.
     func updateAvailable(appID: Int, installedBuild: Int?) -> Bool {
+        if let checked = updateStatuses[appID], checked.installedBuild == installedBuild {
+            if checked.hasUpdate { return true }
+            if let latest = game(appID)?.buildID, let checkedBuild = checked.availableBuild, latest > checkedBuild {
+                return true
+            }
+            return false
+        }
         guard let installedBuild, let latest = game(appID)?.buildID, latest > 0 else { return false }
         return latest > installedBuild
+    }
+
+    /// Checks installed, managed games against Steam PICS (including shared depot owners).
+    /// Automatic checks respect a 15-minute cooldown; interactive checks always run.
+    func checkForUpdates(appIDs: [Int]? = nil, interactive: Bool = false) async {
+        guard Self.enabled, signedIn, !inSession else { return }
+        if checkingUpdates { return }
+        if !interactive, appIDs == nil, let last = updatesCheckedAt,
+           Date().timeIntervalSince(last) < Self.updateCheckCooldown {
+            return
+        }
+        let targetFilter = appIDs.map(Set.init)
+        let targets = SteamGamesModel.shared.games.filter { game in
+            game.installed &&
+            SteamInstallPaths.isManaged(library: game.library) &&
+            DrivePaths.shared.problem(game.library) == nil &&
+            (targetFilter?.contains(game.id) ?? true)
+        }
+        guard !targets.isEmpty else {
+            if interactive { updatesCheckedAt = Date(); updateCheckError = nil }
+            return
+        }
+        checkingUpdates = true
+        if interactive { updateCheckError = nil }
+        defer { checkingUpdates = false }
+        let generation = signInGeneration
+        let drive = Self.drive
+        let records = await Task.detached(priority: .utility) { () -> [Int: SteamInstallRecord] in
+            var map: [Int: SteamInstallRecord] = [:]
+            for game in targets {
+                let steamApps = drive.appendingPathComponent(game.library, isDirectory: true)
+                if let rec = SteamInstallFiles.installRecord(appID: game.id, steamApps: steamApps) {
+                    map[game.id] = rec
+                }
+            }
+            return map
+        }.value
+        guard generation == signInGeneration, signedIn, !inSession, !Task.isCancelled else { return }
+        let ids = records.keys.filter { $0 > 0 && $0 <= Int(UInt32.max) }.map(UInt32.init).sorted()
+        guard !ids.isEmpty else { return }
+        do {
+            if interactive { await session.reconnectIfAuthenticated() }
+            let infos = try await fetcher.fetchInstallInfos(appIDs: ids)
+            guard generation == signInGeneration, signedIn, !inSession else { return }
+            signInRejected = false
+            let now = Date()
+            var next = updateStatuses
+            var updatedCount = 0
+            for appID in ids {
+                guard let rec = records[Int(appID)], let info = infos[appID] else { continue }
+                let targetDepots = info.installDepots().compactMap { d in d.publicManifestID.map { (d.depotID, $0) } }
+                var status = SteamUpdateDetector.compare(record: rec,
+                                                         availableBuild: info.buildID > 0 ? Int(info.buildID) : nil,
+                                                         targetDepots: targetDepots,
+                                                         checkedAt: now)
+                if let existing = next[Int(appID)],
+                   existing.availableBuild == status.availableBuild,
+                   existing.changedDepots == status.changedDepots,
+                   existing.installedBuild == status.installedBuild {
+                    status.deltaPlan = existing.deltaPlan
+                }
+                next[Int(appID)] = status
+                if status.hasUpdate { updatedCount += 1 }
+            }
+            updateStatuses = next
+            updatesCheckedAt = now
+            updateCheckError = nil
+            SteamLog.event("[steam-update] checked=\(ids.count) updates=\(updatedCount) interactive=\(interactive ? 1 : 0)")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation == signInGeneration else { return }
+            if interactive { updateCheckError = SteamSignIn.message(error) }
+            handleSessionError(error, context: "update", report: false)
+        }
+    }
+
+    /// Computes the exact delta download size and changed-file counts for an
+    /// installed game using its previous manifest snapshot when available.
+    func previewUpdate(_ appID: Int) async {
+        guard Self.enabled, signedIn, !inSession, !previewingUpdate.contains(appID),
+              appID > 0, appID <= Int(UInt32.max),
+              let game = SteamGamesModel.shared.games.first(where: { $0.id == appID && $0.installed }),
+              SteamInstallPaths.isManaged(library: game.library),
+              DrivePaths.shared.problem(game.library) == nil else { return }
+        previewingUpdate.insert(appID)
+        updatePreviewErrors[appID] = nil
+        defer { previewingUpdate.remove(appID) }
+        let generation = signInGeneration
+        let apps = Self.drive.appendingPathComponent(game.library, isDirectory: true)
+        do {
+            guard let info = try await fetcher.fetchInstallInfo(appID: UInt32(appID)) else {
+                throw SteamError.appInfoNotFound(UInt32(appID))
+            }
+            guard generation == signInGeneration, signedIn, !inSession else { return }
+            let record = await Task.detached(priority: .utility) {
+                SteamInstallFiles.installRecord(appID: appID, steamApps: apps)
+            }.value
+            guard let record else { return }
+            let targetDepots = info.installDepots().compactMap { d in d.publicManifestID.map { (d.depotID, $0) } }
+            var status = SteamUpdateDetector.compare(record: record,
+                                                     availableBuild: info.buildID > 0 ? Int(info.buildID) : nil,
+                                                     targetDepots: targetDepots)
+            let summary = try await downloader.planUpdate(info, steamApps: apps,
+                                                            manifestCacheURL: Self.manifestCacheURL(appID),
+                                                            ownedDepots: { [weak self] in try? await self?.fetcher.ownedDepotIDs() })
+            guard generation == signInGeneration, signedIn, !inSession else { return }
+            status.deltaPlan = summary
+            updateStatuses[appID] = status
+            updatePreviewErrors[appID] = nil
+            SteamLog.event("[steam-update] preview app=\(appID) changed-depots=\(summary.changedDepots) unchanged-depots=\(summary.unchangedDepots) download-bytes=\(summary.downloadCompressedBytes) reused-bytes=\(summary.reusedBytes) exact=\(summary.exactFromManifest ? 1 : 0)")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation == signInGeneration else { return }
+            updatePreviewErrors[appID] = SteamSignIn.message(error)
+            handleSessionError(error, context: "update", report: false)
+        }
+    }
+
+    /// Queues updates for all provided App IDs (or all available updates).
+    func updateAll(appIDs: [Int]? = nil) {
+        let targets = appIDs ?? availableUpdates
+        for id in targets { install(id) }
+        if !targets.isEmpty {
+            SteamLog.event("[steam-update] queued-all count=\(targets.count)")
+        }
     }
 
     func hasPartialDownload(_ appID: Int, selecting library: String? = nil) -> Bool {
@@ -1323,6 +1509,7 @@ final class SteamOwnedLibrary: ObservableObject {
         let running = active?.id == appID ? active?.task : nil
         let recovering = recoveryTasks.removeValue(forKey: appID)
         recovering?.cancel()
+        repairRequests.remove(appID)
         pause(appID)
         downloads[appID] = nil
         guard !installed, let game = game(appID) else { return }
@@ -1351,6 +1538,7 @@ final class SteamOwnedLibrary: ObservableObject {
     /// already on disk by its SHA-1 before fetching it.
     func repair(_ appID: Int) {
         SteamLog.event("[steam-repair] app=\(appID) requested=1")
+        repairRequests.insert(appID)
         install(appID)
     }
 
@@ -1379,7 +1567,11 @@ final class SteamOwnedLibrary: ObservableObject {
                 }
                 LibraryModel.shared.removeSteam(appID: game.id)
                 ExternalStorage.shared.forgetLibrary(game.id)
+                updateStatuses[game.id] = nil
+                updatePreviewErrors[game.id] = nil
+                repairRequests.remove(game.id)
                 try? FileManager.default.removeItem(at: Self.recoveryURL(game.id))
+                try? FileManager.default.removeItem(at: Self.manifestCacheURL(game.id))
                 DockInstallers.setRunsNext(game.id, true, prefix: MadeiraDock.prefix)
                 SteamGamesModel.shared.refresh()
             } catch { self.error = error.localizedDescription }
@@ -1414,6 +1606,7 @@ final class SteamOwnedLibrary: ObservableObject {
             stage = "content"
             try await ExternalStorage.shared.requireAvailable(library)
             try FileManager.default.createDirectory(at: apps.appendingPathComponent("common", isDirectory: true), withIntermediateDirectories: true)
+            let isRepair = repairRequests.contains(appID)
             let folder = try await downloader.install(info, steamApps: apps,
                                                       validateStorage: {
                                                           try Task.checkCancellation()
@@ -1421,6 +1614,9 @@ final class SteamOwnedLibrary: ObservableObject {
                                                       },
                                                       recoveryURL: DrivePaths.mountID(library) == nil ? nil : Self.recoveryURL(appID),
                                                       recoveryLibrary: library,
+                                                      manifestCacheURL: Self.manifestCacheURL(appID),
+                                                      skipUnchangedDepots: !isRepair,
+                                                      forceVerifyAll: isRepair,
                                                       ownedDepots: { [weak self] in try? await self?.fetcher.ownedDepotIDs() }) { [weak self] progress in
                 self?.downloads[appID]?.progress = progress
                 SteamDownloadBackground.shared.progress(progress)
@@ -1428,6 +1624,9 @@ final class SteamOwnedLibrary: ObservableObject {
             try Task.checkCancellation()
             try await ExternalStorage.shared.requireAvailable(library, write: false)
             downloads[appID] = nil
+            repairRequests.remove(appID)
+            updateStatuses[appID] = nil
+            updatePreviewErrors[appID] = nil
             ExternalStorage.shared.forgetLibrary(appID)
             try? FileManager.default.removeItem(at: Self.recoveryURL(appID))
             // The install record is written last: the game is now "installed" for Dock, and it

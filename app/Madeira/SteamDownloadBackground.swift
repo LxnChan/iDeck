@@ -111,8 +111,9 @@ import UserNotifications
 
     func progress(_ progress: SteamDownloadProgress) {
         if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask {
-            let totalBytes = progress.verification?.totalBytes ?? progress.totalBytes
-            let doneBytes = progress.verification?.checkedBytes ?? progress.doneBytes
+            let useDelta = progress.isDeltaUpdate && progress.networkTotalBytes > 0
+            let totalBytes = progress.verification?.totalBytes ?? (useDelta ? progress.networkTotalBytes : progress.totalBytes)
+            let doneBytes = progress.verification?.checkedBytes ?? (useDelta ? progress.networkDoneBytes : progress.doneBytes)
             let total = Int64(clamping: max(totalBytes, 1))
             if task.progress.totalUnitCount != total { task.progress.totalUnitCount = total }
             task.progress.completedUnitCount = Int64(clamping: min(doneBytes, totalBytes))

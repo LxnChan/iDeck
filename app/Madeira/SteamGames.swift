@@ -471,6 +471,7 @@ struct SteamGamesSection: View {
         SteamGamesModel.shared.refresh()
         if SteamOwnedLibrary.enabled && SteamOwnedLibrary.shared.signedIn {
             await SteamOwnedLibrary.shared.refreshLibrary(interactive: true)
+            await SteamOwnedLibrary.shared.checkForUpdates(interactive: true)
         }
     }
 
@@ -501,6 +502,7 @@ struct SteamGamesSection: View {
                     LibrarySectionHeader(title: "Steam", count: installed.count,
                                          collapsed: collapsible ? $hideInstalled : nil) {
                         if steam.refreshing { ProgressView().accessibilityLabel("Refreshing Steam library") }
+                        else if steam.checkingUpdates { ProgressView().accessibilityLabel("Checking for game updates") }
                     }
                     // Signed out: the account's games need a sign-in; say so here rather
                     // than hiding the section until someone finds Settings › Steam.
@@ -509,6 +511,35 @@ struct SteamGamesSection: View {
                     }
                     if signedIn && steam.signInRejected {
                         SteamReauthCard { showSignIn = true }
+                    }
+                    if part != .notInstalled && signedIn {
+                        let pendingUpdates = steam.availableUpdates
+                        let eligibleUpdates = pendingUpdates.filter {
+                            SteamCompatibilityPrompt(appID: $0, action: .download, proceed: {}) == nil
+                        }
+                        if !pendingUpdates.isEmpty {
+                            HStack(spacing: 10) {
+                                Image(systemName: "arrow.down.circle.fill").foregroundStyle(.tint)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(pendingUpdates.count) update\(pendingUpdates.count == 1 ? "" : "s") available")
+                                        .font(.subheadline.weight(.semibold))
+                                    let knownBytes = pendingUpdates.compactMap { steam.updateStatuses[$0]?.deltaPlan?.downloadCompressedBytes }
+                                    if knownBytes.count == pendingUpdates.count {
+                                        Text("About \(formatBytes(Int64(clamping: knownBytes.reduce(0, +)))) to download")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    } else if eligibleUpdates.count < pendingUpdates.count {
+                                        Text("Games with compatibility notices must be updated individually.")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 6)
+                                Button("Update all") { steam.updateAll(appIDs: eligibleUpdates) }
+                                    .buttonStyle(.borderedProminent).controlSize(.small)
+                                    .disabled(eligibleUpdates.isEmpty)
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 10)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                        }
                     }
                     // Saves that differ on the two sides wait for a choice on the game's page.
                     // A line here, not an alert: an alert would close a page that is open.
@@ -574,10 +605,19 @@ struct SteamGamesSection: View {
         // The library reappears after every session, so this also rereads after a game.
         .onAppear {
             model.refresh()
-            if libraryEnabled { steam.start(); steam.reconcileSession() }
+            if libraryEnabled {
+                steam.start(); steam.reconcileSession()
+                if steam.signedIn { Task { await steam.checkForUpdates(interactive: false) } }
+            }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { model.refresh(); if libraryEnabled { steam.reconcileSession() } }
+            if phase == .active {
+                model.refresh()
+                if libraryEnabled {
+                    steam.reconcileSession()
+                    if steam.signedIn { Task { await steam.checkForUpdates(interactive: false) } }
+                }
+            }
         }
         .sheet(item: $selected) { selection in
             SteamGameSheet(appID: selection.id) { entry in
@@ -1112,9 +1152,21 @@ struct SteamDownloadStatus: View {
         case .active:
             switch p.phase {
             case .preparing: return "Preparing download…"
-            case .finishing: return "Finishing…"
+            case .finishing:
+                if p.removedFiles > 0 {
+                    return "Finishing… removing \(p.removedFiles) obsolete file\(p.removedFiles == 1 ? "" : "s")"
+                }
+                return "Finishing…"
             case .downloading:
-                var parts = ["\(Int(p.fraction * 100))%", "\(formatBytes(Int64(p.doneBytes))) of \(formatBytes(Int64(p.totalBytes)))"]
+                var parts: [String]
+                if p.isDeltaUpdate, p.networkTotalBytes > 0 {
+                    parts = ["\(Int(p.fraction * 100))%", "\(formatBytes(Int64(clamping: p.networkDoneBytes))) of \(formatBytes(Int64(clamping: p.networkTotalBytes)))"]
+                    if p.reusedBytes > 0 {
+                        parts.append("\(formatBytes(Int64(clamping: p.reusedBytes))) reused")
+                    }
+                } else {
+                    parts = ["\(Int(p.fraction * 100))%", "\(formatBytes(Int64(clamping: p.doneBytes))) of \(formatBytes(Int64(clamping: p.totalBytes)))"]
+                }
                 if p.bytesPerSecond.isFinite, p.bytesPerSecond > 0, p.bytesPerSecond < Double(Int64.max) {
                     parts.append("\(formatBytes(Int64(p.bytesPerSecond)))/s")
                     if let remaining = p.remainingTime { parts.append("\(remaining) left") }
@@ -1739,6 +1791,41 @@ struct SteamEntrySection: View {
             } else if downloads, steam.updateAvailable(appID: appID, installedBuild: games.builds[appID]) {
                 Button { requestDownload(appID) } label: { Label("Update available — download", systemImage: "arrow.down.circle") }
                     .disabled(!steam.signedIn)
+                if steam.previewingUpdate.contains(appID) {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Calculating update size…").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if let plan = steam.updateStatuses[appID]?.deltaPlan {
+                    updateSummary(plan)
+                } else if let previewError = steam.updatePreviewErrors[appID] {
+                    Text("Could not estimate update size: \(previewError)")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+            if downloads, download == nil {
+                Button {
+                    Task {
+                        await steam.checkForUpdates(appIDs: [appID], interactive: true)
+                        if steam.updateAvailable(appID: appID, installedBuild: games.builds[appID]) {
+                            await steam.previewUpdate(appID)
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Label("Check for updates", systemImage: "arrow.clockwise")
+                        if steam.checkingUpdates { Spacer(); ProgressView() }
+                    }
+                }
+                .disabled(!steam.canCheckForUpdates)
+                if let checked = steam.updateStatuses[appID] {
+                    Text(checked.hasUpdate
+                         ? "Update detected (\(checked.changedDepots.count) depot\(checked.changedDepots.count == 1 ? "" : "s") changed)."
+                         : "Up to date (checked \(checked.checkedAt.formatted(date: .omitted, time: .shortened))).")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if let err = steam.updateCheckError {
+                    Text(err).font(.caption).foregroundStyle(.orange)
+                }
             }
             if downloads, download == nil {
                 Button { requestDownload(appID, repair: true) } label: { Label("Repair installed files", systemImage: "arrow.triangle.2.circlepath") }
@@ -1747,6 +1834,14 @@ struct SteamEntrySection: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             LabeledContent("App ID", value: String(appID))
+            if let installedBuild = games.builds[appID], installedBuild > 0 {
+                if let latest = steam.updateStatuses[appID]?.availableBuild, latest > 0, latest != installedBuild,
+                   steam.updateAvailable(appID: appID, installedBuild: installedBuild) {
+                    LabeledContent("Build", value: "\(installedBuild) → \(latest)")
+                } else {
+                    LabeledContent("Build", value: String(installedBuild))
+                }
+            }
             if let freeSpace { LabeledContent("Free at install location", value: formatBytes(freeSpace)) }
             if let status = dock.status {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1772,11 +1867,39 @@ struct SteamEntrySection: View {
             freeSpace = steam.installFreeBytes(appID)
         }
         .task(id: "\(entry.steamStart ?? "dock") \(installed?.installed == true) \(download == nil)") { await resolveProgram() }
+        .task(id: "delta-\(appID)-\(games.builds[appID] ?? 0)-\(steam.updateStatuses[appID]?.availableBuild ?? 0)-\(steam.updateAvailable(appID: appID, installedBuild: games.builds[appID]))") {
+            guard downloads, download == nil, steam.signedIn,
+                  steam.updateAvailable(appID: appID, installedBuild: games.builds[appID]),
+                  steam.updateStatuses[appID]?.deltaPlan == nil else { return }
+            await steam.previewUpdate(appID)
+        }
         .confirmationDialog("Uninstall \(entry.title)? Its downloaded files are deleted from this device. Saves stored elsewhere are kept.",
                             isPresented: $confirmUninstall, titleVisibility: .visible) {
             Button("Uninstall", role: .destructive) {
                 if let installed { steam.uninstall(installed) }
                 uninstalled()
+            }
+        }
+    }
+
+    private func updateSummary(_ plan: SteamDeltaPlanSummary) -> some View {
+        let pct = Int((plan.reusedFraction * 100).rounded())
+        var parts: [String] = []
+        if plan.updatedFiles > 0 { parts.append("\(plan.updatedFiles) updated") }
+        if plan.addedFiles > 0 { parts.append("\(plan.addedFiles) new") }
+        if plan.removedFiles > 0 { parts.append("\(plan.removedFiles) removed") }
+        if plan.unchangedDepots > 0 { parts.append("\(plan.unchangedDepots) depot\(plan.unchangedDepots == 1 ? "" : "s") unchanged") }
+        return VStack(alignment: .leading, spacing: 4) {
+            if plan.exactFromManifest {
+                Text("Download \(formatBytes(Int64(clamping: plan.downloadCompressedBytes))) instead of \(formatBytes(Int64(clamping: plan.fullInstallBytes))) (\(pct)% reused)")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !parts.isEmpty {
+                    Text(parts.joined(separator: " · "))
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Up to \(formatBytes(Int64(clamping: plan.downloadCompressedBytes))) to download (\(plan.changedDepots) changed depot\(plan.changedDepots == 1 ? "" : "s")\(plan.unchangedDepots > 0 ? ", \(plan.unchangedDepots) unchanged" : "")). Existing files will be verified to reuse matching blocks.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }

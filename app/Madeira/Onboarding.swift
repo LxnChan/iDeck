@@ -682,6 +682,7 @@ struct SteamSettingsSection: View {
     @ObservedObject private var dock = MadeiraDockModel.shared
     @ObservedObject private var onboarding = OnboardingModel.shared
     @ObservedObject private var downloads = SteamDownloadBackground.shared
+    @ObservedObject private var steam = SteamOwnedLibrary.shared
     @State private var confirmSignOut = false
 
     /// Shown when Steam sign-in or Madeira Dock is available.
@@ -705,6 +706,24 @@ struct SteamSettingsSection: View {
                 Button { onboarding.rerun() } label: { Label("Run setup again", systemImage: "wand.and.stars") }
             }
             if SteamOwnedLibrary.enabled {
+                Button {
+                    Task { await steam.checkForUpdates(interactive: true) }
+                } label: {
+                    HStack {
+                        Label("Check for game updates", systemImage: "arrow.triangle.2.circlepath")
+                        if steam.checkingUpdates { Spacer(); ProgressView() }
+                    }
+                }
+                .disabled(!steam.canCheckForUpdates)
+                if let checked = steam.updatesCheckedAt {
+                    let count = steam.availableUpdates.count
+                    Text(count > 0
+                         ? "\(count) update\(count == 1 ? "" : "s") available (checked \(checked.formatted(date: .omitted, time: .shortened)))."
+                         : "Installed Steam games are up to date (checked \(checked.formatted(date: .omitted, time: .shortened))).")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if let error = steam.updateCheckError {
+                    Text(error).font(.caption).foregroundStyle(.orange)
+                }
                 Toggle("Keep screen awake while downloading", isOn: $downloads.keepScreenAwake)
                 Text("Prevents automatic screen locking during downloads while iDeck is open. Locking the device manually or switching apps still depends on iOS background limits. Downloads use up to 8 concurrent chunks.")
                     .font(.caption).foregroundStyle(.secondary)
