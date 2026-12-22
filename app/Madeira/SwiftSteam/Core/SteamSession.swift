@@ -20,6 +20,8 @@ class SteamSession {
     private(set) var accountName: String = ""
     private(set) var personaName: String = ""
     private(set) var cellID: UInt32 = 0
+    /// Non-secret diagnostic summary from the most recent rejected logon.
+    private(set) var lastLogonDiagnostic: String?
     /// While true the session neither connects nor reconnects: a game session
     /// runs, and Valve's own client must be the only one logged on with this
     /// account (see `suspend()`).
@@ -270,14 +272,13 @@ class SteamSession {
 
         // No logon bytes, token fragments or token claims are logged.
 
-        // ClientLogonResponse (EMsg 5515) is NOT job-correlated — it's an unsolicited push.
+        // ClientLogOnResponse (EMsg 751) is NOT job-correlated — it's an unsolicited push.
         // Register a one-time handler that resolves the continuation when the response arrives.
-        // Also handle legacy EMsg 751 (old CMsgClientLogOnResponse numbering).
+        lastLogonDiagnostic = nil
         let resumeOnce = LogonResumeGuard()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let cleanupHandlers = { [weak self] in
                 self?.messageHandlers.removeValue(forKey: EMsg.clientLogonResponse.rawValue)
-                self?.messageHandlers.removeValue(forKey: 751)
                 self?.messageHandlers.removeValue(forKey: EMsg.clientLoggedOff.rawValue)
                 self?.cancelLogon = nil
             }
@@ -302,14 +303,16 @@ class SteamSession {
                 guard !resumeOnce.resumed else { return }
 
                 let eResultCode: UInt32
+                let eResultExtended: String
                 let heartbeatSecs: Int32
                 let outCellID: UInt32
 
                 if message.isProtobuf {
-                    // EMsg 5515: standard protobuf ClientLogonResponse
+                    // EMsg 751: standard protobuf ClientLogOnResponse
                     do {
                         let logonResponse = try CMsgClientLogonResponse.deserialize(from: message.body)
                         eResultCode = UInt32(logonResponse.eresult)
+                        eResultExtended = String(logonResponse.eresultExtended)
                         heartbeatSecs = logonResponse.heartbeatSeconds > 0 ? logonResponse.heartbeatSeconds : 30
                         outCellID = logonResponse.cellID
                     } catch {
@@ -325,11 +328,12 @@ class SteamSession {
                     eResultCode = message.body.withUnsafeBytes {
                         UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
                     }
+                    eResultExtended = "na"
                     heartbeatSecs = 30
                     outCellID = 0
                 }
 
-                SteamLog.trace("ClientLogonResponse: eresult=\(eResultCode)")
+                SteamLog.trace("ClientLogonResponse: eresult=\(eResultCode) extended=\(eResultExtended)")
 
                 // TryAnotherCM (48): server is overloaded, need to connect to a different server
                 if eResultCode == EResult.tryAnotherCM.rawValue {
@@ -339,6 +343,7 @@ class SteamSession {
                 }
 
                 guard let result = EResult(rawValue: eResultCode), result.isSuccess else {
+                    self.lastLogonDiagnostic = "extended=\(eResultExtended) " + Self.tokenMetadata(for: accessToken)
                     resumeThrowing(SteamError.logonDenied(eResultCode))
                     return
                 }
@@ -355,6 +360,7 @@ class SteamSession {
                     return
                 }
 
+                self.lastLogonDiagnostic = nil
                 self.steamID = message.header.steamid
                 self.sessionID = message.header.clientSessionid
                 self.heartbeatInterval = heartbeatSecs
@@ -368,7 +374,6 @@ class SteamSession {
             }
 
             messageHandlers[EMsg.clientLogonResponse.rawValue] = handleLogonResponse
-            messageHandlers[751] = handleLogonResponse  // Legacy EMsg numbering
 
             // Also catch immediate rejection via ClientLoggedOff
             messageHandlers[EMsg.clientLoggedOff.rawValue] = { _ in
@@ -662,16 +667,39 @@ class SteamSession {
         handleUnsolicitedMessage(message)
     }
 
+    /// Non-secret timing and allowlisted audience metadata for diagnosing rejected logons.
+    static func tokenMetadata(for jwt: String, now: Date = Date()) -> String {
+        let parts = jwt.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[1].utf8.count <= 8192 else { return "jwt=0" }
+        var encoded = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        encoded += String(repeating: "=", count: (4 - encoded.count % 4) % 4)
+        guard let data = Data(base64Encoded: encoded),
+              let claims = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "jwt=0" }
+        let nowSecs = Int64(now.timeIntervalSince1970)
+        let iat = (claims["iat"] as? NSNumber)?.int64Value
+        let exp = (claims["exp"] as? NSNumber)?.int64Value
+        let allowedAudiences: Set<String> = ["client", "web", "mobile", "renew", "derive", "webapi"]
+        let rawAudiences: [String]
+        if let list = claims["aud"] as? [String] { rawAudiences = list }
+        else if let single = claims["aud"] as? String { rawAudiences = [single] }
+        else { rawAudiences = [] }
+        let audiences = Set(rawAudiences.filter { allowedAudiences.contains($0) }).sorted()
+        let iatAge = iat.map { String(nowSecs - $0) } ?? "-"
+        let expLeft = exp.map { String($0 - nowSecs) } ?? "-"
+        let lifetime = (iat != nil && exp != nil) ? String(exp! - iat!) : "-"
+        return "jwt=1 iat-age-s=\(iatAge) exp-left-s=\(expLeft) lifetime-s=\(lifetime) aud=\(audiences.isEmpty ? "none" : audiences.joined(separator: ","))"
+    }
+
     private static func messageName(_ raw: UInt32) -> String {
         switch raw {
         case EMsg.multi.rawValue: return "Multi"
         case EMsg.clientLogon.rawValue: return "ClientLogon"
-        case EMsg.clientLogonResponse.rawValue: return "ClientLogonResponse"
-        case 751: return "ClientLogOnResponse(legacy)"
+        case EMsg.clientLogonResponse.rawValue: return "ClientLogOnResponse"
         case EMsg.clientLoggedOff.rawValue: return "ClientLoggedOff"
         case EMsg.clientHeartBeat.rawValue: return "ClientHeartBeat"
         case EMsg.clientHello.rawValue: return "ClientHello"
         case EMsg.serviceMethodResponse.rawValue: return "ServiceMethodResponse"
+        case EMsg.serviceMethodCallFromClientNonAuthed.rawValue: return "ServiceMethodCallFromClientNonAuthed"
         default: return "EMsg\(raw)"
         }
     }
@@ -715,7 +743,7 @@ class SteamSession {
         case EMsg.clientLoggedOff.rawValue:
             SteamLog.trace("Received ClientLoggedOff")
             handleDisconnect(error: nil)
-        case 751:
+        case EMsg.clientLogonResponse.rawValue:
             // Late-arriving ClientLogOnResponse (handlers already cleaned up by timeout).
             // Parse eresult so we can log it accurately.
             if !message.isProtobuf, message.body.count >= 4 {
@@ -724,6 +752,10 @@ class SteamSession {
                 }
                 let label = eResult == EResult.tryAnotherCM.rawValue ? " (TryAnotherCM — handled by retry logic)" : ""
                 SteamLog.trace("Late ClientLogOnResponse: eresult=\(eResult)\(label)")
+            } else if message.isProtobuf, let logonResponse = try? CMsgClientLogonResponse.deserialize(from: message.body) {
+                let code = UInt32(bitPattern: logonResponse.eresult)
+                let label = code == EResult.tryAnotherCM.rawValue ? " (TryAnotherCM — handled by retry logic)" : ""
+                SteamLog.trace("Late ClientLogOnResponse: eresult=\(code) extended=\(logonResponse.eresultExtended)\(label)")
             }
         default:
             SteamLog.trace("Unhandled EMsg \(message.rawEMsg) (\(message.body.count) bytes)")

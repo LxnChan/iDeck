@@ -61,10 +61,15 @@ actor SteamConnection {
     private let serverList = CMServerList()
     private var currentEndpoint: String?
     private var activeConnect: UUID?
+    private var preferCachedServers = false
     // Called on this transport actor. Sendable prevents a handler created on
     // the main actor from implicitly carrying that isolation across the boundary.
     private var messageHandler: (@Sendable (Data) -> Void)?
     private var disconnectHandler: (@Sendable (Error?) -> Void)?
+
+    func setPreferCachedServers(_ enabled: Bool) {
+        preferCachedServers = enabled
+    }
 
     var isConnected: Bool {
         webSocketTask?.state == .running
@@ -82,7 +87,13 @@ actor SteamConnection {
             try Task.checkCancellation()
             guard activeConnect == generation else { throw CancellationError() }
             let server: CMServerList.CMServer
-            do { server = try await serverList.getServer(excluding: tried) }
+            do {
+                if preferCachedServers {
+                    server = try await serverList.getServer(excluding: tried, preferCache: true)
+                } else {
+                    server = try await serverList.getServer(excluding: tried)
+                }
+            }
             catch { throw lastFailure ?? error }
             guard activeConnect == generation else { throw CancellationError() }
             tried.insert(server.endpoint)
@@ -254,5 +265,184 @@ actor SteamConnection {
         }
         disconnect()
         try await connect()
+    }
+}
+
+// MARK: - Unauthenticated CM Auth Transport
+
+/// Shared fallback for IAuthenticationService when api.steampowered.com times out
+/// or cannot be reached over HTTPS. Never sends ClientLogon, so it does not
+/// conflict with an authenticated session or Madeira Dock.
+actor SteamCMAuthTransport {
+    static let shared = SteamCMAuthTransport()
+
+    private static let preLogonSteamID: UInt64 = 76561197960265728
+    private static let idleTimeout: UInt64 = 60_000_000_000
+
+    private var connection: SteamConnection?
+    private var connectTask: Task<SteamConnection, Error>?
+    private var idleTask: Task<Void, Never>?
+    private var jobIDCounter: UInt64 = 0
+    private var pendingJobs: [UInt64: CheckedContinuation<SteamMessageCodec.IncomingMessage, Error>] = [:]
+
+    func call(method: String, body: Data, timeout: TimeInterval = 15) async throws -> (Data, UInt32) {
+        try Task.checkCancellation()
+        let active = try await ensureConnected()
+        try Task.checkCancellation()
+        resetIdleTimer()
+
+        jobIDCounter += 1
+        let jobID = jobIDCounter
+
+        var header = CMsgProtoBufHeader()
+        header.steamid = 0
+        header.clientSessionid = 0
+        header.targetJobName = "Authentication.\(method)#1"
+        header.jobidSource = jobID
+
+        let encoded = SteamMessageCodec.encode(
+            eMsg: .serviceMethodCallFromClientNonAuthed,
+            header: header,
+            body: body
+        )
+
+        var timeoutTask: Task<Void, Never>?
+        defer { timeoutTask?.cancel() }
+        let response: SteamMessageCodec.IncomingMessage = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pendingJobs[jobID] = continuation
+                Task {
+                    do {
+                        try await active.send(encoded)
+                    } catch {
+                        await self.failPending(jobID: jobID, error: error)
+                    }
+                }
+                timeoutTask = Task {
+                    try? await Task.sleep(nanoseconds: UInt64(max(1, timeout) * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    await self.failPending(jobID: jobID, error: SteamError.connectionTimeout)
+                }
+            }
+        } onCancel: {
+            Task { await self.failPending(jobID: jobID, error: CancellationError()) }
+        }
+
+        let code = response.header.eresult > 0 ? UInt32(response.header.eresult) : 0
+        return (response.body, code)
+    }
+
+    func disconnect() async {
+        idleTask?.cancel()
+        idleTask = nil
+        connectTask?.cancel()
+        connectTask = nil
+        let existing = connection
+        connection = nil
+        failAllPending(SteamError.disconnected)
+        await existing?.disconnect()
+    }
+
+    private func ensureConnected() async throws -> SteamConnection {
+        if let existing = connection, await existing.isConnected {
+            return existing
+        }
+        if let inFlight = connectTask {
+            return try await inFlight.value
+        }
+        let task = Task<SteamConnection, Error> {
+            let conn = SteamConnection()
+            await conn.setPreferCachedServers(true)
+            await conn.setMessageHandler { [weak self] data in
+                Task { await self?.handleMessage(data, depth: 0) }
+            }
+            await conn.setDisconnectHandler { [weak self] error in
+                Task { await self?.handleDisconnect(conn: conn, error: error) }
+            }
+            try await conn.connect()
+            do {
+                let hello = SteamMessageCodec.encodeClientMessage(
+                    eMsg: .clientHello,
+                    body: CMsgClientHello().serialize(),
+                    steamID: Self.preLogonSteamID,
+                    sessionID: 0
+                )
+                try await conn.send(hello)
+            } catch {
+                await conn.disconnect()
+                throw error
+            }
+            return conn
+        }
+        connectTask = task
+        defer { connectTask = nil }
+        do {
+            let conn = try await task.value
+            connection = conn
+            resetIdleTimer()
+            return conn
+        } catch {
+            throw error
+        }
+    }
+
+    private func resetIdleTimer() {
+        idleTask?.cancel()
+        idleTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.idleTimeout)
+            guard !Task.isCancelled else { return }
+            await self?.disconnect()
+        }
+    }
+
+    private func failPending(jobID: UInt64, error: Error) {
+        if let cont = pendingJobs.removeValue(forKey: jobID) {
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func failAllPending(_ error: Error) {
+        let pending = pendingJobs
+        pendingJobs.removeAll()
+        for (_, cont) in pending {
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func handleDisconnect(conn: SteamConnection, error: Error?) {
+        guard connection === conn else { return }
+        idleTask?.cancel()
+        idleTask = nil
+        connection = nil
+        failAllPending(error.map { SteamCMTransportPolicy.sanitized($0) } ?? SteamError.disconnected)
+    }
+
+    private func handleMessage(_ data: Data, depth: Int) {
+        guard depth < 4 else { return }
+        guard let message = try? SteamMessageCodec.decode(data) else { return }
+        if message.rawEMsg == EMsg.multi.rawValue {
+            guard let multi = try? CMsgMulti.deserialize(from: message.body) else { return }
+            var payload = multi.messageBody
+            if multi.sizeUnzipped > 0 {
+                guard let inflated = payload.gunzip(expectedSize: Int(multi.sizeUnzipped)) else { return }
+                payload = inflated
+            }
+            var offset = 0
+            while offset + 4 <= payload.count {
+                let rawLength = payload.withUnsafeBytes {
+                    $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+                }
+                let length = Int(UInt32(littleEndian: rawLength))
+                offset += 4
+                guard length >= 0, offset + length <= payload.count else { break }
+                handleMessage(payload.subdata(in: offset..<offset + length), depth: depth + 1)
+                offset += length
+            }
+            return
+        }
+        if message.header.jobidTarget != UInt64.max,
+           let cont = pendingJobs.removeValue(forKey: message.header.jobidTarget) {
+            cont.resume(returning: message)
+        }
     }
 }

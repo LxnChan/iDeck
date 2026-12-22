@@ -413,6 +413,12 @@ struct MadeiraApp: App {
         // ml1172: read the screen on the main thread; library entries, whose
         // default Resolution comes from it, are also made on other threads.
         _ = ResolutionChoices.screen
+        SteamAuthAPI.configure(
+            transportObserver: { _, metrics in SteamNetworkMetrics.log(metrics, kind: "auth") },
+            eventLogger: { SteamLog.connection($0) },
+            proxyActive: { NetworkProxySettings.shared.isAppActive },
+            fallbackCall: { method, body in try await SteamCMAuthTransport.shared.call(method: method, body: body) }
+        )
     }
 
     var body: some Scene {

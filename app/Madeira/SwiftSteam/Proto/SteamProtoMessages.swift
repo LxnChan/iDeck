@@ -575,6 +575,7 @@ struct CMsgClientLogonResponse {
     var clientSuppliedSteamID: UInt64 = 0
     var vanityURL: String = ""
     var cellID: UInt32 = 0
+    var eresultExtended: Int32 = 0
 
     static func deserialize(from data: Data) throws -> Self {
         var decoder = ProtobufDecoder(data)
@@ -585,6 +586,7 @@ struct CMsgClientLogonResponse {
             case 1: msg.eresult = Int32(truncatingIfNeeded: try decoder.readVarint())       // eresult = 1
             case 3: msg.heartbeatSeconds = Int32(truncatingIfNeeded: try decoder.readVarint()) // heartbeat_seconds = 3
             case 7: msg.cellID = UInt32(truncatingIfNeeded: try decoder.readVarint())                           // cell_id = 7
+            case 10: msg.eresultExtended = Int32(truncatingIfNeeded: try decoder.readVarint()) // eresult_extended = 10
             case 14: msg.vanityURL = try decoder.readString()                               // vanity_url = 14
             case 20: msg.clientSuppliedSteamID = try decoder.readFixed64()                  // client_supplied_steamid = 20
             default: try decoder.skip(wireType: tag.wireType)

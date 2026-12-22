@@ -2498,8 +2498,13 @@ struct LibraryGroupedGames<LocalCell: View>: View {
             if cached.isFresh && !force { nextRefresh = cached.updated.addingTimeInterval(6 * 3600); return }
         }
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 20
-        let session = NetworkProxySettings.shared.makeSession(configuration: configuration, delegate: SteamProfileRedirects())
+        configuration.waitsForConnectivity = false
+        let session = NetworkProxySettings.shared.makeSession(
+            configuration: configuration,
+            delegate: SteamProfileRedirects(onMetrics: { SteamNetworkMetrics.log($0, kind: "profile") })
+        )
         defer { session.invalidateAndCancel() }
         do {
             let snapshot = try await loader.refresh(steamID: credentials.id, accessToken: credentials.access, refreshToken: credentials.refresh,
@@ -2517,7 +2522,8 @@ struct LibraryGroupedGames<LocalCell: View>: View {
             nextRefresh = snapshot.updated.addingTimeInterval(6 * 3600)
         } catch {
             guard generation == current, !Task.isCancelled else { return }
-            SteamLog.event("[steam-profile] refresh unavailable reason=\(SteamSignIn.reason(error))")
+            let reason = (error as? SteamProfileFailure)?.summary ?? SteamSignIn.reason(error)
+            SteamLog.event("[steam-profile] refresh unavailable reason=\(reason)")
         }
     }
 }

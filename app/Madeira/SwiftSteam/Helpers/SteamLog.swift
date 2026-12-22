@@ -53,6 +53,19 @@ final class SteamNetworkMetrics: NSObject, URLSessionTaskDelegate, @unchecked Se
         return String(max(0, Int(end.timeIntervalSince(start) * 1000)))
     }
 
+    static func errorChain(_ error: Error) -> String {
+        var parts: [String] = []
+        var current: NSError? = error as NSError
+        for _ in 0..<4 {
+            guard let failure = current else { break }
+            let domain = [NSURLErrorDomain, NSPOSIXErrorDomain, "kCFErrorDomainCFNetwork"].contains(failure.domain)
+                ? failure.domain : "other"
+            parts.append("\(domain):\(failure.code)")
+            current = failure.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return parts.joined(separator: "->")
+    }
+
     static func log(_ metrics: URLSessionTaskMetrics, kind: String) {
         guard SteamLog.connectionsEnabled else { return }
         for (index, transaction) in metrics.transactionMetrics.enumerated() {
@@ -60,6 +73,7 @@ final class SteamNetworkMetrics: NSObject, URLSessionTaskDelegate, @unchecked Se
                 + "remote=\(transaction.remoteAddress ?? "-") "
                 + "protocol=\(transaction.networkProtocolName ?? "-") proxy=\(transaction.isProxyConnection ? 1 : 0) "
                 + "reused=\(transaction.isReusedConnection ? 1 : 0) status=\((transaction.response as? HTTPURLResponse)?.statusCode ?? 0) "
+                + "fetch-started=\(transaction.fetchStartDate == nil ? 0 : 1) "
                 + "dns-ms=\(milliseconds(transaction.domainLookupStartDate, transaction.domainLookupEndDate)) "
                 + "connect-ms=\(milliseconds(transaction.connectStartDate, transaction.connectEndDate)) "
                 + "tls-ms=\(milliseconds(transaction.secureConnectionStartDate, transaction.secureConnectionEndDate)) "

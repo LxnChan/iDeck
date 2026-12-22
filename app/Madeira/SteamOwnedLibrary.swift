@@ -532,9 +532,13 @@ final class SteamOwnedLibrary: ObservableObject {
 
     private func handleSessionError(_ error: Error, context: String, report: Bool = true) {
         if case SteamError.logonDenied(let code) = error, SteamError.signInExpiredCodes.contains(code) {
+            let wasRejected = signInRejected
             signInRejected = true
             self.error = "Your Steam sign-in is no longer valid. Sign in again to refresh your Steam library and newly purchased games."
-            SteamLog.event("[steam-account] stored sign-in rejected code=\(code)")
+            if !wasRejected {
+                let detail = session.lastLogonDiagnostic.map { " " + $0 } ?? ""
+                SteamLog.event("[steam-account] stored sign-in rejected code=\(code)\(detail)")
+            }
             return
         }
         if report { self.error = SteamSignIn.message(error) }

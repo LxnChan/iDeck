@@ -28,9 +28,9 @@ enum EMsg: UInt32 {
 
     case multi = 1
     case clientHeartBeat = 703
-    case clientHello = 4006
+    case clientHello = 9805
     case clientLogon = 5514
-    case clientLogonResponse = 5515
+    case clientLogonResponse = 751
     case clientLogOff = 706
     case clientLoggedOff = 757
     case clientLicenseList = 780
@@ -43,6 +43,7 @@ enum EMsg: UInt32 {
     case serviceMethod = 146
     case serviceMethodResponse = 147
     case serviceMethodCallFromClient = 151
+    case serviceMethodCallFromClientNonAuthed = 9804
 
     /// The raw value with the protobuf flag set.
     var masked: UInt32 { rawValue | EMsg.protoMask }

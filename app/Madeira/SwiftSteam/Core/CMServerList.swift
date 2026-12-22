@@ -50,9 +50,26 @@ actor CMServerList {
         return fresh.count
     }
 
+    /// Skip redundant background discovery once another CMServerList instance
+    /// has persisted a fresh directory list for this defaults store.
+    func hasFreshCache() -> Bool {
+        guard let fetchedAt = defaults.object(forKey: cacheKey + "_fetched_at") as? Date,
+              Date().timeIntervalSince(fetchedAt) < staleInterval,
+              let cached = cachedServers(log: false), !cached.isEmpty else {
+            return false
+        }
+        return true
+    }
+
     /// Get the best available CM server to connect to
-    func getServer(excluding: Set<String> = []) async throws -> CMServer {
-        if servers.isEmpty || isListStale {
+    func getServer(excluding: Set<String> = [], preferCache: Bool = false) async throws -> CMServer {
+        if preferCache && servers.isEmpty, let cached = cachedServers(log: true), !cached.isEmpty {
+            servers = cached
+            if let fetchedAt = defaults.object(forKey: cacheKey + "_fetched_at") as? Date {
+                lastFetched = fetchedAt
+            }
+        }
+        if servers.isEmpty || (!preferCache && isListStale) {
             try await refreshServerList()
         }
 
@@ -155,6 +172,7 @@ actor CMServerList {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 10
             config.timeoutIntervalForResource = 12
+            config.waitsForConnectivity = false
             let http = NetworkProxySettings.shared.makeSession(configuration: config, delegate: SteamNetworkMetrics(kind: "directory"))
             defer { http.finishTasksAndInvalidate() }
             (data, response) = try await http.data(for: request)
@@ -206,14 +224,20 @@ actor CMServerList {
     }
 
     private func loadCachedServers() -> [CMServer]? {
+        cachedServers(log: true)
+    }
+
+    private func cachedServers(log: Bool) -> [CMServer]? {
         guard let data = defaults.data(forKey: cacheKey),
               let cached = try? JSONDecoder().decode([CMServer].self, from: data) else {
             return nil
         }
         var seen = Set<String>()
-        let age = (defaults.object(forKey: cacheKey + "_fetched_at") as? Date)
-            .map { String(max(0, Int(Date().timeIntervalSince($0)))) } ?? "unknown"
-        SteamLog.connection("directory cache read servers=\(cached.count) age-seconds=\(age)")
+        if log {
+            let age = (defaults.object(forKey: cacheKey + "_fetched_at") as? Date)
+                .map { String(max(0, Int(Date().timeIntervalSince($0)))) } ?? "unknown"
+            SteamLog.connection("directory cache read servers=\(cached.count) age-seconds=\(age)")
+        }
         return cached.filter { Self.validHost($0.host) && $0.port > 0 && seen.insert($0.endpoint).inserted }
     }
 }
@@ -272,6 +296,11 @@ final class SteamCMDirectoryWarmup {
         }
         var attempt = 0
         while !Task.isCancelled && !gameActive && !completed {
+            if await directory.hasFreshCache() {
+                completed = true
+                SteamLog.connection("directory warmup skipped: cache already fresh")
+                return
+            }
             attempt += 1
             let began = Date()
             do {
@@ -284,7 +313,7 @@ final class SteamCMDirectoryWarmup {
                 let delay = Self.retryDelay(attempt: attempt)
                 let failure = (error as? SteamError) ?? SteamCMTransportPolicy.sanitized(error)
                 SteamLog.connection("directory warmup failed attempt=\(attempt) elapsed-ms=\(Int(Date().timeIntervalSince(began) * 1000)) "
-                    + "reason=\(failure) retry-seconds=\(delay / 1_000_000_000)")
+                    + "reason=\(failure) detail=\(SteamNetworkMetrics.errorChain(error)) retry-seconds=\(delay / 1_000_000_000)")
                 do { try await sleep(delay) }
                 catch { return }
             }

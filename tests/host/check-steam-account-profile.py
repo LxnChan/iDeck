@@ -29,16 +29,23 @@ actor Server {
     var requests: [URLRequest] = []
     var unavailable = false
     var wrongAccount = false
-    func configure(unavailable: Bool = false, wrongAccount: Bool = false) {
-        self.unavailable = unavailable; self.wrongAccount = wrongAccount; requests = []
+    var renewEResult: String?
+    func configure(unavailable: Bool = false, wrongAccount: Bool = false, renewEResult: String? = nil) {
+        self.unavailable = unavailable; self.wrongAccount = wrongAccount; self.renewEResult = renewEResult; requests = []
     }
     func fetch(_ request: URLRequest) throws -> (Data, URLResponse) {
         requests.append(request)
         let url = request.url!
         let status = unavailable ? 503 : 200
         let data: Data
+        var headers: [String: String]? = nil
         if url.path.contains("GenerateAccessTokenForApp") {
-            data = Data("{\"response\":{\"access_token\":\"\(jwt(user))\"}}".utf8)
+            if let renewEResult {
+                headers = ["x-eresult": renewEResult]
+                data = Data("{\"response\":{}}".utf8)
+            } else {
+                data = Data("{\"response\":{\"access_token\":\"\(jwt(user))\"}}".utf8)
+            }
         } else if url.host == "api.steampowered.com" {
             data = summary(wrongAccount ? other : user)
         } else if url.host == "steamcommunity.com" {
@@ -46,7 +53,7 @@ actor Server {
         } else {
             data = Data([1, 2, 3])
         }
-        return (data, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        return (data, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!)
     }
 }
 @main struct Checks {
@@ -75,7 +82,17 @@ actor Server {
         do {
             _ = try await loader.refresh(steamID: user, accessToken: "x", fetch: fetch, prepareImage: prepare)
             preconditionFailure("unavailable endpoints must fail")
-        } catch {}
+        } catch let failure as SteamProfileFailure {
+            require(failure.summary == "summary:http-503,xml:http-503", "failure records sanitized stage statuses")
+        }
+        await server.configure(unavailable: true, renewEResult: "15")
+        do {
+            _ = try await loader.refresh(steamID: user, accessToken: "", refreshToken: "secret-refresh", fetch: fetch, prepareImage: prepare)
+            preconditionFailure("rejected renewal with unavailable XML must fail")
+        } catch let failure as SteamProfileFailure {
+            require(failure.summary == "renew:eresult-15,xml:http-503" && !failure.summary.contains("secret-refresh"),
+                    "renewal x-eresult is surfaced without leaking tokens")
+        }
         let retained = await loader.cached(user)
         require(retained?.updated == result.updated, "network failures preserve cached avatar")
 

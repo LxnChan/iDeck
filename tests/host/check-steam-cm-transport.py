@@ -344,7 +344,17 @@ actor Harness {
         let final = try JSONDecoder().decode([CMServerList.CMServer].self,
             from: lateDefaults.data(forKey: "swiftsteam_cm_servers_websocket")!)
         assert(final[0].host == "cm-new.steampowered.com")
-        print("PASS: startup warmup retries through outages, bounded backoff, single flight, persistence and game cancellation/resume")
+
+        // A fresh persistent cache satisfies both preferCache lookups and warmup with zero HTTP calls.
+        let (freshList, freshScript, freshDefaults) = directory([.fail(-1001)], cached: cached)
+        freshDefaults.set(Date(), forKey: "swiftsteam_cm_servers_websocket_fetched_at")
+        let cachedServer = try await freshList.getServer(preferCache: true)
+        assert(cachedServer.endpoint == cached[0].endpoint)
+        let freshWarmup = SteamCMDirectoryWarmup(directory: freshList)
+        freshWarmup.start()
+        try await until { freshWarmup.completed && !freshWarmup.warming }
+        let zeroCalls = await freshScript.count; assert(zeroCalls == 0)
+        print("PASS: startup warmup retries through outages, bounded backoff, single flight, persistence, fresh-cache skip and game cancellation/resume")
     }
     static func checkLogging() {
         SteamLog.connection("extended-disabled-marker")
@@ -430,9 +440,10 @@ extension SteamConnection {
 }
 '''.replace('REGISTRATION', registration)
             prelude = source[:source.index('actor DirectoryScript {')]
+            connection_only = connection.split('// MARK: - Unauthenticated CM Auth Transport')[0]
             for kind in ['baseline', 'sendable']:
                 callbacks = directory / f'callbacks-{kind}.swift'
-                transport = connection.replace('@Sendable ', '') if kind == 'baseline' else connection
+                transport = connection_only.replace('@Sendable ', '') if kind == 'baseline' else connection_only
                 callbacks.write_text(prelude + transport + callback_driver, encoding='utf-8')
                 callback_binary = directory / f'callbacks-{kind}'
                 subprocess.run([compiler, '-parse-as-library', '-swift-version', '5',

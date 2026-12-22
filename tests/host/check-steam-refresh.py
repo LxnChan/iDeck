@@ -236,7 +236,9 @@ actor SteamConnection {
                 if field.fieldNumber == 108 { tokens.append(try decoder.readString()) }
                 else { try decoder.skip(wireType: field.wireType) }
             }
-            var response = ProtobufEncoder(); response.writeUInt32(fieldNumber: 1, value: code)
+            var response = ProtobufEncoder()
+            response.writeUInt32(fieldNumber: 1, value: code)
+            if code == 15 { response.writeUInt32(fieldNumber: 10, value: 42) }
             let body = response.data, pause = delay
             Task {
                 try await Task.sleep(nanoseconds: pause)
@@ -256,6 +258,14 @@ SESSION_SOURCES
 @main struct Checks {
     @MainActor static func main() async throws {
         precondition(EMsg.clientLogOff.rawValue == 706 && EMsg.clientLoggedOff.rawValue == 757)
+        precondition(EMsg.clientHello.rawValue == 9805 && EMsg.clientLogonResponse.rawValue == 751)
+        precondition(EMsg.serviceMethodCallFromClientNonAuthed.rawValue == 9804)
+        let samplePayload = Data(#"{"sub":"secret-id","iat":1000,"exp":2000,"aud":["client","renew","private-claim"]}"#.utf8)
+            .base64EncodedString().replacingOccurrences(of: "=", with: "")
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        let metadata = SteamSession.tokenMetadata(for: "hdr." + samplePayload + ".sig", now: Date(timeIntervalSince1970: 1200))
+        precondition(metadata == "jwt=1 iat-age-s=200 exp-left-s=800 lifetime-s=1000 aud=client,renew")
+        precondition(!metadata.contains("secret-id") && !metadata.contains("private-claim"))
         let session = SteamSession(), transport = SteamConnection.latest!
         await transport.configure(delay: 30_000_000)
         async let a: Void = session.ensureConnected()
@@ -282,14 +292,17 @@ SESSION_SOURCES
         } catch SteamError.connectionTimeout {}
         await session.disconnectGracefully()
 
-        // Rejection closes the old transport, and replacement credentials reconnect.
+        // Rejection closes the old transport, records non-secret diagnostics, and replacement credentials reconnect.
         await transport.configure(delay: 1_000_000, code: 15)
         do { try await session.ensureConnected(); preconditionFailure("rejection accepted") }
         catch SteamError.logonDenied(15) {}
+        precondition(session.lastLogonDiagnostic?.contains("extended=42") == true)
+        precondition(session.lastLogonDiagnostic?.contains("jwt=0") == true)
         let connected = await transport.isConnected
         precondition(!connected)
         await transport.configure(delay: 1_000_000)
         try await session.ensureConnected()
+        precondition(session.lastLogonDiagnostic == nil)
         await session.disconnectGracefully()
         print("PASS: one login for concurrent callers, old timeout isolation, partial PICS rejection, and reconnect after code 15")
     }

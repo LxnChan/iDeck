@@ -78,6 +78,11 @@ struct SteamProfileSnapshot: Codable, Sendable {
     var isFresh: Bool { Date().timeIntervalSince(updated) < 6 * 3600 }
 }
 
+struct SteamProfileFailure: Error, CustomStringConvertible {
+    let summary: String
+    var description: String { summary }
+}
+
 /// Parsing, cache I/O, and network retries run independently of SwiftUI's main actor.
 actor SteamProfileLoader {
     typealias Fetch = @Sendable (URLRequest) async throws -> (Data, URLResponse)
@@ -100,6 +105,7 @@ actor SteamProfileLoader {
                  prepareImage: @Sendable (Data) async -> Data?,
                  onTokenRenewed: (@Sendable (String, String?) -> Void)? = nil) async throws -> SteamProfileSnapshot {
         try Task.checkCancellation()
+        var failures: [String] = []
         var accessToken = accessToken
         if accessToken.isEmpty, !refreshToken.isEmpty {
             var request = URLRequest(url: URL(string: "https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/")!)
@@ -108,40 +114,72 @@ actor SteamProfileLoader {
             let encoded = refreshToken.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
             request.httpBody = Data("refresh_token=\(encoded)&steamid=\(steamID)&renewal_type=0".utf8)
             request.timeoutInterval = 10
-            if let (data, response) = try? await fetch(request), (response as? HTTPURLResponse)?.statusCode == 200,
-               data.count <= 64 * 1024, let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let body = root["response"] as? [String: Any], let token = body["access_token"] as? String,
-               SteamSettingsProfile.steamID(refreshToken: token) == steamID {
-                accessToken = token
-                let rotated = (body["refresh_token"] as? String).flatMap {
-                    !$0.isEmpty && SteamSettingsProfile.steamID(refreshToken: $0) == steamID ? $0 : nil
+            do {
+                let (data, response) = try await fetch(request)
+                let http = response as? HTTPURLResponse
+                let status = http?.statusCode ?? 0
+                if let eresult = http?.value(forHTTPHeaderField: "x-eresult"), let code = UInt32(eresult), code != 1 {
+                    failures.append("renew:eresult-\(code)")
+                } else if status != 200 {
+                    failures.append("renew:http-\(status)")
+                } else if data.count <= 64 * 1024,
+                          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let body = root["response"] as? [String: Any],
+                          let token = body["access_token"] as? String,
+                          SteamSettingsProfile.steamID(refreshToken: token) == steamID {
+                    accessToken = token
+                    let rotated = (body["refresh_token"] as? String).flatMap {
+                        !$0.isEmpty && SteamSettingsProfile.steamID(refreshToken: $0) == steamID ? $0 : nil
+                    }
+                    onTokenRenewed?(token, rotated)
+                } else {
+                    failures.append("renew:invalid")
                 }
-                onTokenRenewed?(token, rotated)
+            } catch {
+                try Task.checkCancellation()
+                let nsError = error as NSError
+                failures.append(nsError.domain == NSURLErrorDomain ? "renew:url-\(nsError.code)" : "renew:err-\(nsError.code)")
             }
         }
-        var requests: [URLRequest] = []
+        var requests: [(stage: String, request: URLRequest)] = []
         if !accessToken.isEmpty {
             var url = URLComponents(string: "https://api.steampowered.com/ISteamUserOAuth/GetUserSummaries/v1/")!
             url.queryItems = [URLQueryItem(name: "access_token", value: accessToken),
                               URLQueryItem(name: "steamids", value: String(steamID))]
-            requests.append(URLRequest(url: url.url!))
+            requests.append(("summary", URLRequest(url: url.url!)))
         }
-        requests.append(URLRequest(url: URL(string: "https://steamcommunity.com/profiles/\(steamID)/?xml=1")!))
-        for var request in requests {
+        requests.append(("xml", URLRequest(url: URL(string: "https://steamcommunity.com/profiles/\(steamID)/?xml=1")!)))
+        for entry in requests {
+            var request = entry.request
             try Task.checkCancellation()
             request.timeoutInterval = 10
             do {
                 let (data, response) = try await fetch(request)
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else { continue }
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard status == 200 else {
+                    failures.append("\(entry.stage):http-\(status)")
+                    continue
+                }
                 let profile = request.url?.host == "api.steampowered.com"
                     ? SteamSettingsProfile.summary(data, steamID: steamID)
                     : SteamSettingsProfile.parse(data, steamID: steamID)
-                guard let profile, let avatar = profile.avatarURL else { continue }
+                guard let profile, let avatar = profile.avatarURL else {
+                    failures.append("\(entry.stage):parse")
+                    continue
+                }
                 var imageRequest = URLRequest(url: avatar)
                 imageRequest.timeoutInterval = 10
                 let (image, imageResponse) = try await fetch(imageRequest)
-                guard (imageResponse as? HTTPURLResponse)?.statusCode == 200, image.count <= 2 * 1024 * 1024,
-                      let prepared = await prepareImage(image), !prepared.isEmpty, prepared.count <= 2 * 1024 * 1024 else { continue }
+                let imageStatus = (imageResponse as? HTTPURLResponse)?.statusCode ?? 0
+                guard imageStatus == 200 else {
+                    failures.append("avatar:http-\(imageStatus)")
+                    continue
+                }
+                guard image.count <= 2 * 1024 * 1024,
+                      let prepared = await prepareImage(image), !prepared.isEmpty, prepared.count <= 2 * 1024 * 1024 else {
+                    failures.append("avatar:decode")
+                    continue
+                }
                 try Task.checkCancellation()
                 let result = SteamProfileSnapshot(steamID: steamID, profile: profile, image: prepared, updated: Date())
                 memory[steamID] = result
@@ -153,16 +191,23 @@ actor SteamProfileLoader {
                 return result
             } catch {
                 try Task.checkCancellation()
+                let nsError = error as NSError
+                failures.append(nsError.domain == NSURLErrorDomain ? "\(entry.stage):url-\(nsError.code)" : "\(entry.stage):err-\(nsError.code)")
             }
         }
-        throw URLError(.resourceUnavailable)
+        throw SteamProfileFailure(summary: failures.isEmpty ? "unavailable" : failures.joined(separator: ","))
     }
 }
 
 /// Refuse redirects so a profile credential cannot leave the official API endpoint.
 final class SteamProfileRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let onMetrics: (@Sendable (URLSessionTaskMetrics) -> Void)?
+    init(onMetrics: (@Sendable (URLSessionTaskMetrics) -> Void)? = nil) { self.onMetrics = onMetrics }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        onMetrics?(metrics)
     }
 }
