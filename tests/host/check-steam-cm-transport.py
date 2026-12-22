@@ -139,6 +139,7 @@ final class FakeSession {
 actor Harness {
     let serverList: CMServerList
     var currentEndpoint: String?, activeConnect: UUID?
+    var preferCachedServers = false
     var webSocketTask: FakeTask?, urlSession: FakeSession?
     var attempts: [String] = [], tasks: [FakeTask] = [], sessions: [FakeSession] = []
     var receives = 0
