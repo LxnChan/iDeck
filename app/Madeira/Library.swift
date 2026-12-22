@@ -2620,9 +2620,346 @@ private enum LibrarySettingsPage: String, CaseIterable, Identifiable {
 }
 
 private struct LibrarySettingsDetailMargins: ViewModifier {
+    private struct DetailContext: Equatable {
+        let minX: Int
+        let maxX: Int
+        let sidebarVisible: Bool
+        let isRTL: Bool
+    }
+
+    /// Compensates when a split-view detail Form loses its leading outer inset
+    /// next to a visible sidebar while keeping its native grouped card shape.
+    private static func computeAdjustment(
+        renderedLeading: CGFloat,
+        renderedTrailing: CGFloat,
+        currentApplied: CGFloat,
+        sameContext: Bool,
+        alreadySettled: Bool
+    ) -> (next: CGFloat, markSettled: Bool)? {
+        guard renderedTrailing >= 12, renderedTrailing <= 48,
+              renderedLeading >= -4, renderedLeading <= 80 else {
+            return nil
+        }
+        if sameContext && alreadySettled {
+            return nil
+        }
+        if sameContext && currentApplied > 0 && renderedLeading - renderedTrailing > 2 {
+            // Shifting the form restored native leading spacing; revert once and stop
+            // retrying for this geometry so the column cannot oscillate.
+            return (0, true)
+        }
+        let nativeLeading = renderedLeading - currentApplied
+        let desired = max(0, min(48, renderedTrailing - nativeLeading))
+        let rounded = (desired * 2).rounded() / 2
+        if currentApplied == 0 && abs(renderedLeading - renderedTrailing) <= 2 {
+            return nil
+        }
+        if abs(rounded - currentApplied) <= 0.5 {
+            return nil
+        }
+        return (rounded, false)
+    }
+
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var leadingAdjustment: CGFloat = 0
+
     func body(content: Content) -> some View {
+        let applied = horizontalSizeClass == .compact ? 0 : leadingAdjustment
         content
             .formStyle(.grouped)
+            .padding(.leading, applied)
+            .background {
+                if applied > 0 {
+                    Color(uiColor: .systemGroupedBackground)
+                        .ignoresSafeArea(edges: .vertical)
+                }
+            }
+            .background(
+                DetailMarginProbe(
+                    isCompact: horizontalSizeClass == .compact,
+                    currentApplied: applied
+                ) { next in
+                    guard abs(next - leadingAdjustment) > 0.5 else { return }
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        leadingAdjustment = next
+                    }
+                }
+            )
+    }
+
+    private struct DetailMarginProbe: UIViewRepresentable {
+        let isCompact: Bool
+        let currentApplied: CGFloat
+        let onChange: (CGFloat) -> Void
+
+        func makeUIView(context: Context) -> ProbeView {
+            let view = ProbeView()
+            view.isUserInteractionEnabled = false
+            view.backgroundColor = .clear
+            return view
+        }
+
+        func updateUIView(_ view: ProbeView, context: Context) {
+            let appliedChanged = abs(view.currentApplied - currentApplied) > 0.5
+            view.isCompact = isCompact
+            view.currentApplied = currentApplied
+            view.onChange = onChange
+            if isCompact {
+                view.cancelPending()
+                return
+            }
+            view.scheduleMeasure(followUp: appliedChanged)
+        }
+    }
+
+    private final class ProbeView: UIView {
+        var isCompact = false
+        var currentApplied: CGFloat = 0
+        var onChange: ((CGFloat) -> Void)?
+
+        private var lastContext: DetailContext?
+        private var settledContext: DetailContext?
+        private var emptyRetries = 0
+        private var pendingMeasure: DispatchWorkItem?
+        private var pendingFollowUp: DispatchWorkItem?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil {
+                cancelPending()
+            } else if !isCompact {
+                scheduleMeasure(followUp: true)
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard window != nil, !isCompact else { return }
+            scheduleMeasure(followUp: false)
+        }
+
+        func cancelPending() {
+            pendingMeasure?.cancel()
+            pendingMeasure = nil
+            pendingFollowUp?.cancel()
+            pendingFollowUp = nil
+        }
+
+        func scheduleMeasure(followUp: Bool) {
+            pendingMeasure?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.performMeasure()
+            }
+            pendingMeasure = item
+            DispatchQueue.main.async(execute: item)
+            if followUp {
+                scheduleFollowUp(delay: 0.35)
+            }
+        }
+
+        private func scheduleFollowUp(delay: TimeInterval) {
+            pendingFollowUp?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.performMeasure()
+            }
+            pendingFollowUp = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+
+        private func performMeasure() {
+            guard !isCompact, let window else { return }
+            let detailFrame = convert(bounds, to: window)
+            guard detailFrame.width > 100, detailFrame.height > 100 else { return }
+
+            let isRTL = effectiveUserInterfaceLayoutDirection == .rightToLeft
+            var sidebarVisible = false
+            var visibleMinX = detailFrame.minX
+            var visibleMaxX = detailFrame.maxX
+            if let split = Self.owningSplitViewController(from: self),
+               !split.isCollapsed,
+               Self.isBesideDisplayMode(split.displayMode),
+               let primaryView = split.viewController(for: .primary)?.view,
+               primaryView.window === window,
+               !primaryView.isHidden,
+               primaryView.alpha > 0.01 {
+                let primaryFrame = primaryView.convert(primaryView.bounds, to: window)
+                if primaryFrame.width > 40, primaryFrame.intersects(window.bounds) {
+                    sidebarVisible = true
+                    if isRTL {
+                        if primaryFrame.minX > detailFrame.midX && primaryFrame.minX < detailFrame.maxX {
+                            visibleMaxX = min(visibleMaxX, primaryFrame.minX)
+                        }
+                    } else {
+                        if primaryFrame.maxX < detailFrame.midX && primaryFrame.maxX > detailFrame.minX {
+                            visibleMinX = max(visibleMinX, primaryFrame.maxX)
+                        }
+                    }
+                }
+            }
+
+            let detailContext = DetailContext(
+                minX: Int(visibleMinX.rounded()),
+                maxX: Int(visibleMaxX.rounded()),
+                sidebarVisible: sidebarVisible,
+                isRTL: isRTL
+            )
+            let sameContext = detailContext == lastContext
+            if !sameContext {
+                lastContext = detailContext
+                settledContext = nil
+                emptyRetries = 0
+                scheduleFollowUp(delay: 0.35)
+            }
+
+            guard let scroll = Self.findScrollView(from: self, probeFrame: detailFrame, in: window),
+                  let cardFrame = Self.widestCardFrame(
+                      in: scroll,
+                      visibleMinX: visibleMinX,
+                      visibleMaxX: visibleMaxX,
+                      window: window
+                  ) else {
+                if emptyRetries < 6 {
+                    emptyRetries += 1
+                    scheduleFollowUp(delay: 0.05)
+                }
+                return
+            }
+            emptyRetries = 0
+            if !sameContext {
+                scheduleFollowUp(delay: 0.35)
+            }
+
+            let renderedLeading = isRTL ? visibleMaxX - cardFrame.maxX : cardFrame.minX - visibleMinX
+            let renderedTrailing = isRTL ? cardFrame.minX - visibleMinX : visibleMaxX - cardFrame.maxX
+            guard let decision = LibrarySettingsDetailMargins.computeAdjustment(
+                renderedLeading: renderedLeading,
+                renderedTrailing: renderedTrailing,
+                currentApplied: currentApplied,
+                sameContext: sameContext,
+                alreadySettled: settledContext == detailContext
+            ) else {
+                return
+            }
+            if decision.markSettled {
+                settledContext = detailContext
+            }
+            onChange?(decision.next)
+        }
+
+        private static func owningSplitViewController(from view: UIView) -> UISplitViewController? {
+            var responder: UIResponder? = view
+            while let current = responder {
+                if let split = current as? UISplitViewController {
+                    return split
+                }
+                if let controller = current as? UIViewController, let split = controller.splitViewController {
+                    return split
+                }
+                responder = current.next
+            }
+            return nil
+        }
+
+        private static func isBesideDisplayMode(_ mode: UISplitViewController.DisplayMode) -> Bool {
+            switch mode {
+            case .oneBesideSecondary, .twoBesideSecondary, .twoDisplaceSecondary:
+                return true
+            default:
+                return false
+            }
+        }
+
+        private static func findScrollView(from probe: UIView, probeFrame: CGRect, in window: UIWindow) -> UIScrollView? {
+            var container = probe.superview
+            while let current = container {
+                if let found = searchScrollView(in: current, probe: probe, probeFrame: probeFrame, window: window) {
+                    return found
+                }
+                if current.next is UIViewController || current === window {
+                    break
+                }
+                container = current.superview
+            }
+            return nil
+        }
+
+        private static func searchScrollView(in root: UIView, probe: UIView, probeFrame: CGRect, window: UIWindow) -> UIScrollView? {
+            for subview in root.subviews {
+                if subview === probe || subview.isHidden || subview.alpha <= 0.01 {
+                    continue
+                }
+                if let scroll = subview as? UIScrollView, (subview is UICollectionView || subview is UITableView) {
+                    let frame = scroll.convert(scroll.bounds, to: window)
+                    let overlap = frame.intersection(probeFrame)
+                    if !overlap.isNull && overlap.width > probeFrame.width * 0.5 && overlap.height > probeFrame.height * 0.5 {
+                        return scroll
+                    }
+                }
+                if let nested = searchScrollView(in: subview, probe: probe, probeFrame: probeFrame, window: window) {
+                    return nested
+                }
+            }
+            return nil
+        }
+
+        private static func widestCardFrame(
+            in scroll: UIScrollView,
+            visibleMinX: CGFloat,
+            visibleMaxX: CGFloat,
+            window: UIWindow
+        ) -> CGRect? {
+            let visibleWidth = visibleMaxX - visibleMinX
+            guard visibleWidth > 100 else { return nil }
+            let viewport = scroll.convert(scroll.bounds, to: window).intersection(window.bounds)
+            let cells: [UIView]
+            if let collectionView = scroll as? UICollectionView {
+                cells = collectionView.visibleCells
+            } else if let tableView = scroll as? UITableView {
+                cells = tableView.visibleCells
+            } else {
+                return nil
+            }
+            var best: CGRect?
+            for cell in cells where !cell.isHidden && cell.alpha > 0.01 {
+                let frame = cell.convert(cell.bounds, to: window)
+                if frame.height >= 20, frame.intersects(viewport), frame.width > 0, frame.width < visibleWidth - 4 {
+                    if let currentBest = best {
+                        if frame.width > currentBest.width {
+                            best = frame
+                        }
+                    } else {
+                        best = frame
+                    }
+                }
+            }
+            if best != nil {
+                return best
+            }
+            for cell in cells where !cell.isHidden && cell.alpha > 0.01 {
+                let background: UIView?
+                if let collectionCell = cell as? UICollectionViewCell {
+                    background = collectionCell.backgroundView
+                } else if let tableCell = cell as? UITableViewCell {
+                    background = tableCell.backgroundView
+                } else {
+                    background = nil
+                }
+                guard let background, !background.isHidden, background.alpha > 0.01 else { continue }
+                let frame = background.convert(background.bounds, to: window)
+                if frame.height >= 20, frame.intersects(viewport), frame.width > 0, frame.width < visibleWidth - 4 {
+                    if let currentBest = best {
+                        if frame.width > currentBest.width {
+                            best = frame
+                        }
+                    } else {
+                        best = frame
+                    }
+                }
+            }
+            return best
+        }
     }
 }
 

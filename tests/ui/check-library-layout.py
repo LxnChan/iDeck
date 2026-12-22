@@ -323,6 +323,7 @@ for runtime_item, device_type, existing_udid in candidates[:4]:
             ('settings-collapsed', ['--settings', '--collapsed-sidebar']),
             ('settings-round-trip', ['--settings', '--round-trip']),
             ('library-round-trip', ['--round-trip']),
+            ('settings-asymmetric', ['--settings', '--flush-leading']),
         ]
         container = Path(output('xcrun', 'simctl', 'get_app_container', device, bundle, 'data'))
         docs = container / 'Documents'

@@ -92,6 +92,22 @@ class LayoutEvidenceChecks(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 self.checks['check_window_capture']('capture.png', self.report())
 
+    def test_fixture_extracts_settings_margin_probe_and_asymmetric_scenario(self):
+        source = (ROOT / 'tests/ui/check-library-layout.py').read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        funcs = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name in {'block', 'fixture'}]
+        namespace = {'ROOT': ROOT}
+        exec(compile(ast.Module(body=funcs, type_ignores=[]), '<layout fixture>', 'exec'), namespace)
+        library = (ROOT / 'app/Madeira/Library.swift').read_text(encoding='utf-8')
+        fixture_swift = namespace['fixture'](library)
+        self.assertIn('DetailMarginProbe', fixture_swift)
+        self.assertIn('computeAdjustment(', fixture_swift)
+        self.assertIn('settings-asymmetric', fixture_swift)
+        self.assertIn("'settings-asymmetric'", source)
+        self.assertNotIn('LogStore', fixture_swift)
+        self.assertNotIn('oneDisplaceSecondary', fixture_swift)
+
 
 class SimulatorImageChecks(unittest.TestCase):
     def test_ready_image_and_unusable_duplicate_are_safe(self):

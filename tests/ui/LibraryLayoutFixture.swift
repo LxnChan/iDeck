@@ -282,6 +282,7 @@ private struct LayoutFixture: View {
                 }
             }
         }
+        .padding(.leading, arguments.contains("--flush-leading") ? -20 : 0)
         .modifier(LibrarySettingsDetailMargins())
         .navigationTitle(page.title).navigationBarTitleDisplayMode(.inline)
         .background(Measure(id: "settings-detail"))
@@ -296,6 +297,7 @@ private struct BatchLayoutRunner: View {
         ("settings-collapsed", ["--settings", "--collapsed-sidebar"]),
         ("settings-round-trip", ["--settings", "--round-trip"]),
         ("library-round-trip", ["--round-trip"]),
+        ("settings-asymmetric", ["--settings", "--flush-leading"]),
     ]
     @State private var index = 0
 
