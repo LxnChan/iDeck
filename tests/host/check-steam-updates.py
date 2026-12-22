@@ -558,9 +558,12 @@ func vdf(_ build: Int, gid9001: UInt64, gid9002: UInt64, gid9003: UInt64) -> [UI
             require((try? Data(contentsOf: installDir.appendingPathComponent("user_settings.ini"))) == Data("user_setting=1\n".utf8),
                     "untracked user file preserved")
             // Check file contents
-            require(try Data(contentsOf: installDir.appendingPathComponent("swapped.bin")).count == 8192, "swapped file exact length")
-            require(try Data(contentsOf: installDir.appendingPathComponent("new/pack.dat")).count == 5000, "renamed file exact length")
-            require(try Data(contentsOf: installDir.appendingPathComponent("shrink.bin")).count == 6000, "shrunk file truncated cleanly")
+            let swappedBytes = try Data(contentsOf: installDir.appendingPathComponent("swapped.bin"))
+            let renamedBytes = try Data(contentsOf: installDir.appendingPathComponent("new/pack.dat"))
+            let shrunkBytes = try Data(contentsOf: installDir.appendingPathComponent("shrink.bin"))
+            require(swappedBytes.count == 8192, "swapped file exact length")
+            require(renamedBytes.count == 5000, "renamed file exact length")
+            require(shrunkBytes.count == 6000, "shrunk file truncated cleanly")
             return
         }
 
