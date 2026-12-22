@@ -39,5 +39,12 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Initialize wine submodule for release tests
+        run: |
+          set -euo pipefail
+          git submodule sync wine
+          git -c protocol.version=2 submodule update --init --depth 1 wine || \
+            git submodule update --init wine
+
       - name: Run release and workflow contract tests
         run: python3 -B tools/run-ci-checks.py --release-only
