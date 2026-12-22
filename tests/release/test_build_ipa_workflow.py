@@ -74,19 +74,61 @@ def bash_executable():
 
 
 class BuildIPAWorkflowChecks(unittest.TestCase):
-    def test_normal_build_and_required_layout_are_independent(self):
-        workflow = (ROOT / ".github/workflows/build-ipa.yml").read_text(encoding="utf-8")
+    def read_workflow(self, name):
+        return (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+
+    def job_names(self, workflow):
         jobs = workflow.split("\njobs:\n", 1)[1]
-        self.assertTrue({"layout", "build"}.issubset(re.findall(r"^  ([\w-]+):\s*$", jobs, re.MULTILINE)))
-        layout, build = jobs.split("\n  build:\n", 1)
-        self.assertIn("runs-on: macos-26", layout)
-        self.assertIn("runs-on: xcode-27", build)
-        self.assertNotIn("continue-on-error", layout)
-        self.assertNotIn("needs:", build)
-        self.assertNotRegex(jobs, r"(?m)^    if:", msg="The normal build must not be profile-gated")
-        self.assertIn("  group: build-ipa-${{ github.ref }}\n", workflow)
+        return re.findall(r"^  ([\w-]+):\s*$", jobs, re.MULTILINE), jobs
+
+    def test_ipa_build_and_independent_checks_use_separate_workflows(self):
+        build_workflow = self.read_workflow("build-ipa.yml")
+        build_jobs, build_body = self.job_names(build_workflow)
+        self.assertEqual(build_jobs, ["build"])
+        self.assertIn("runs-on: xcode-27", build_body)
+        self.assertNotIn("needs:", build_body)
+        self.assertNotRegex(build_body, r"(?m)^    if:", msg="The normal build must not be profile-gated")
+        self.assertIn("run-name: ${{ inputs.run_title || '' }}\n", build_workflow)
+        self.assertIn("  group: build-ipa-${{ github.ref }}\n", build_workflow)
+        for ignored in (
+            ".github/workflows/steam-recovery.yml",
+            ".github/workflows/ipad-layout.yml",
+            ".github/workflows/release-checks.yml",
+            "tests/host/check-steam-refresh.py",
+        ):
+            self.assertIn(f"      - '{ignored}'\n", build_workflow)
+        self.assertNotIn("      - 'tests/ui/**'\n", build_workflow)
         for retired in ("runtime_profile", "runtime223", "build223", "build-runtime223.py"):
-            self.assertNotIn(retired, workflow)
+            self.assertNotIn(retired, build_workflow)
+
+        layout_workflow = self.read_workflow("ipad-layout.yml")
+        layout_jobs, layout_body = self.job_names(layout_workflow)
+        self.assertEqual(layout_jobs, ["layout"])
+        self.assertIn("runs-on: macos-26", layout_body)
+        self.assertNotIn("continue-on-error", layout_body)
+        self.assertIn("run-name: ${{ inputs.run_title || '' }}\n", layout_workflow)
+        self.assertIn("  group: ipad-layout-${{ github.ref }}\n", layout_workflow)
+        self.assertIn("python3 -B tests/ui/check-library-layout.py", layout_body)
+        self.assertIn("name: navigation-layout-${{ github.sha }}", layout_body)
+
+        steam_workflow = self.read_workflow("steam-recovery.yml")
+        steam_jobs, steam_body = self.job_names(steam_workflow)
+        self.assertEqual(steam_jobs, ["steam-refresh"])
+        self.assertIn("runs-on: ubuntu-latest", steam_body)
+        self.assertIn("container: swift:6.2", steam_body)
+        self.assertNotIn("continue-on-error", steam_body)
+        self.assertIn("run-name: ${{ inputs.run_title || '' }}\n", steam_workflow)
+        self.assertIn("  group: steam-recovery-${{ github.ref }}\n", steam_workflow)
+        self.assertIn("python3 -B tests/host/check-steam-refresh.py --require-swift", steam_body)
+
+        release_workflow = self.read_workflow("release-checks.yml")
+        release_jobs, release_body = self.job_names(release_workflow)
+        self.assertEqual(release_jobs, ["release-checks"])
+        self.assertIn("runs-on: ubuntu-latest", release_body)
+        self.assertNotIn("continue-on-error", release_body)
+        self.assertIn("run-name: ${{ inputs.run_title || '' }}\n", release_workflow)
+        self.assertIn("  group: release-checks-${{ github.ref }}\n", release_workflow)
+        self.assertIn("python3 -B tools/run-ci-checks.py --release-only", release_body)
 
 
 class BuildIPAPackagingChecks(unittest.TestCase):

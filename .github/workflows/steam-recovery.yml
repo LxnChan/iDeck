@@ -1,0 +1,54 @@
+name: Check Steam Recovery
+# An empty push run-name lets GitHub use only the commit subject, excluding sign-off lines.
+run-name: ${{ inputs.run_title || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_title:
+        description: 'Change-specific run title: type(scope): summary'
+        required: true
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - 'app/Madeira/SteamOwnedLibrary.swift'
+      - 'app/Madeira/Library.swift'
+      - 'app/Madeira/SwiftSteam/Auth/SteamTokenStore.swift'
+      - 'app/Madeira/SwiftSteam/Core/SteamSession.swift'
+      - 'app/Madeira/SwiftSteam/Core/SteamProtocol.swift'
+      - 'app/Madeira/SwiftSteam/Core/SteamError.swift'
+      - 'app/Madeira/SwiftSteam/Core/SteamMessageCodec.swift'
+      - 'app/Madeira/SwiftSteam/Core/SteamCMSession.swift'
+      - 'app/Madeira/SwiftSteam/Core/LicenseListBox.swift'
+      - 'app/Madeira/SwiftSteam/Proto/SteamProtoMessages.swift'
+      - 'tests/host/check-steam-refresh.py'
+      - '.github/workflows/steam-recovery.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: steam-recovery-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  steam-refresh:
+    name: Check Steam Sign-in and Refresh Recovery
+    runs-on: ubuntu-latest
+    container: swift:6.2
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install test driver
+        run: apt-get update && apt-get install -y --no-install-recommends python3
+
+      - name: Run Steam recovery regressions
+        run: python3 -B tests/host/check-steam-refresh.py --require-swift

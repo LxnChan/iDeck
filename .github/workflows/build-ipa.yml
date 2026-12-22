@@ -45,6 +45,12 @@ on:
       - '.gitignore'
       - 'docs/**'
       - 'experiments/**'
+      - '.github/workflows/steam-recovery.yml'
+      - '.github/workflows/ipad-layout.yml'
+      - '.github/workflows/release-checks.yml'
+      - '.github/workflows/cef64-component.yml'
+      - '.github/workflows/cef64-crashpad.yml'
+      - 'tests/host/check-steam-refresh.py'
 
 permissions:
   contents: read
@@ -60,48 +66,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  steam-refresh:
-    name: Check Steam Sign-in and Refresh Recovery
-    runs-on: ubuntu-latest
-    container: swift:6.2
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install test driver
-        run: apt-get update && apt-get install -y --no-install-recommends python3
-      - name: Run Steam recovery regressions
-        run: python3 -B tests/host/check-steam-refresh.py --require-swift
-
-  layout:
-    name: Check iPad Navigation Layout
-    # Xcode 27 hosted images have a shared CoreSimulator runtime mount defect
-    # (actions/runner-images#14946). Keep required UI checks on the stable image
-    # while the installable app continues to build with the iOS 27 SDK.
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - name: Checkout layout sources
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Check native iPad navigation layout
-        timeout-minutes: 25
-        run: python3 -B tests/ui/check-library-layout.py
-
-      - name: Upload navigation layout screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: navigation-layout-${{ github.sha }}
-          path: |
-            output/ui-layout/*.png
-            output/ui-layout/*.json
-            output/ui-layout/*.log
-            output/ui-layout/Fixture.swift
-          retention-days: 7
-          if-no-files-found: ignore
-
   build:
     name: Build & Package IPA
     runs-on: xcode-27

@@ -1,0 +1,43 @@
+name: Check Release & Workflow Contracts
+# An empty push run-name lets GitHub use only the commit subject, excluding sign-off lines.
+run-name: ${{ inputs.run_title || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_title:
+        description: 'Change-specific run title: type(scope): summary'
+        required: true
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/**'
+      - 'tests/release/**'
+      - 'tools/**'
+      - 'tests/ui/check-library-layout.py'
+      - 'tests/ui/simulator_runtime.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-checks:
+    name: Run Release & Workflow Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run release and workflow contract tests
+        run: python3 -B tools/run-ci-checks.py --release-only
